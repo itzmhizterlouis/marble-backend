@@ -27,6 +27,10 @@ jobs:
         with:
           python-version: "3.12"
           cache: pip
+      - name: Install media and Redis test dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends ffmpeg redis-server
       - run: pip install -e '.[dev]'
       - run: ruff check app tests
       - run: pytest -q
