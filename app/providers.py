@@ -4,6 +4,7 @@ import hashlib
 import hmac
 import time
 import uuid
+from contextlib import ExitStack
 from pathlib import Path
 
 import httpx
@@ -59,7 +60,13 @@ class UploadPostClient:
             except ValueError:
                 message, code = response.text, f"provider_http_{response.status_code}"
             raise ProviderError(code, message, response.status_code)
-        return response.json()
+        try:
+            payload = response.json()
+        except ValueError as exc:
+            raise ProviderError("provider_invalid_response", "Upload-Post returned an invalid response") from exc
+        if not isinstance(payload, dict):
+            raise ProviderError("provider_invalid_response", "Upload-Post returned an invalid response")
+        return payload
 
     async def verify_account(self) -> dict:
         return await self._json("GET", "/uploadposts/me")
@@ -117,11 +124,82 @@ class UploadPostClient:
                 return caption
         return youtube_title
 
+    async def tiktok_settings(self, profile: str) -> dict:
+        return await self._json("GET", "/uploadposts/tiktok/settings", params={"profile": profile})
+
+    async def publish_photo(
+        self,
+        *,
+        profile: str,
+        photos: list[tuple[Path, str]],
+        post_id: str,
+        revision: int,
+        versions: list[dict],
+        scheduled_at: str | None,
+        timezone: str | None,
+        facebook_page_id: str | None,
+        linkedin_page_id: str | None,
+        request_id: str,
+        idempotency_key: str | None = None,
+    ) -> dict:
+        data: dict[str, str | list[str]] = {
+            "user": profile,
+            "external_id": post_id,
+            "request_id": request_id,
+            "async_upload": "true",
+            "platform[]": [version["platform"] for version in versions],
+        }
+        for version in versions:
+            platform, caption = version["platform"], version["caption"]
+            if platform == "tiktok":
+                data["tiktok_description"] = caption
+                if version.get("title"):
+                    data["tiktok_title"] = version["title"]
+                data["privacy_level"] = version["photo_privacy_level"]
+            elif platform == "facebook":
+                data["facebook_description"] = caption
+                data["facebook_media_type"] = "POSTS"
+                if facebook_page_id:
+                    data["facebook_page_id"] = facebook_page_id
+            elif platform == "linkedin":
+                data["linkedin_description"] = caption
+                if linkedin_page_id:
+                    data["target_linkedin_page_id"] = linkedin_page_id
+            else:
+                data[f"{platform}_title"] = caption
+                if platform == "x":
+                    data["x_long_text_as_post"] = "false"
+        if scheduled_at:
+            data["scheduled_date"] = scheduled_at
+            if timezone:
+                data["timezone"] = timezone
+        try:
+            with ExitStack() as files:
+                parts = [
+                    ("photos[]", (path.name, files.enter_context(path.open("rb")), mime_type))
+                    for path, mime_type in photos
+                ]
+                result = await self._json(
+                    "POST", "/upload_photos", data=data,
+                    files=parts,
+                    headers={
+                        "Idempotency-Key": idempotency_key or upload_idempotency_key(post_id, revision),
+                        "X-Request-Id": request_id,
+                    },
+                )
+                if not isinstance(result, dict):
+                    raise ValueError("Expected an Upload-Post response object")
+                return result
+        except OSError as exc:
+            raise ProviderError("media_unavailable", "The photo file is unavailable", 503) from exc
+        except ValueError as exc:
+            raise ProviderError("provider_invalid_response", "Awaiting confirmation from Upload-Post") from exc
+
     async def publish_video(
         self,
         *,
         profile: str,
-        video_path: Path,
+        video_path: Path | str,
         post_id: str,
         revision: int,
         versions: list[dict],
@@ -183,14 +261,20 @@ class UploadPostClient:
         )
         try:
             async with httpx.AsyncClient(base_url=self.settings.upload_post_base_url, timeout=None) as client:
-                with video_path.open("rb") as video:
-                    mime_type = "video/quicktime" if video_path.suffix.lower() == ".mov" else "video/mp4"
+                if isinstance(video_path, str):
+                    # A short-lived R2 URL lets the provider fetch large videos directly.
                     response = await client.post(
-                        "/upload",
-                        headers=headers,
-                        data=data,
-                        files={"video": (video_path.name, video, mime_type)},
+                        "/upload", headers=headers, data=data, files={"video": (None, video_path)},
                     )
+                else:
+                    with video_path.open("rb") as video:
+                        mime_type = "video/quicktime" if video_path.suffix.lower() == ".mov" else "video/mp4"
+                        response = await client.post(
+                            "/upload",
+                            headers=headers,
+                            data=data,
+                            files={"video": (video_path.name, video, mime_type)},
+                        )
         except (httpx.HTTPError, OSError) as exc:
             raise ProviderError("provider_unavailable", "Upload-Post is temporarily unavailable", 503) from exc
         if response.is_error:
@@ -198,11 +282,10 @@ class UploadPostClient:
                 body = response.json()
             except ValueError:
                 body = {}
-            raise ProviderError(
-                body.get("error_code", "publish_failed"),
-                body.get("message") or body.get("error") or response.text,
-                response.status_code,
-            )
+            message = body.get("message") or body.get("error") or response.text
+            if isinstance(video_path, str):
+                message = "Upload-Post could not accept this video"
+            raise ProviderError(body.get("error_code", "publish_failed"), message, response.status_code)
         return response.json()
 
     async def status(self, *, request_id: str | None = None, job_id: str | None = None) -> dict:
@@ -228,10 +311,24 @@ class UploadPostClient:
         )
 
     async def update_schedule(self, job_id: str, payload: dict) -> dict:
-        return await self._json("PATCH", f"/uploadposts/schedule/{job_id}", json=payload)
+        result = await self._json("PATCH", f"/uploadposts/schedule/{job_id}", json=payload)
+        if result.get("success") is False:
+            raise ProviderError("provider_invalid_response", "Upload-Post did not confirm the schedule change")
+        return result
+
+    async def schedule_details(self, job_id: str) -> dict:
+        return await self._json("GET", f"/uploadposts/schedule/{job_id}")
+
+    async def list_schedules(self, profile: str, start: str, end: str) -> dict:
+        return await self._json("GET", "/uploadposts/schedule", params={
+            "profile_username": profile, "from": start, "to": end,
+        })
 
     async def cancel_schedule(self, job_id: str) -> dict:
-        return await self._json("DELETE", f"/uploadposts/schedule/{job_id}")
+        result = await self._json("DELETE", f"/uploadposts/schedule/{job_id}")
+        if result.get("success") is False:
+            raise ProviderError("provider_invalid_response", "Upload-Post did not confirm cancellation")
+        return result
 
     async def profile_analytics(
         self,

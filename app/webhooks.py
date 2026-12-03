@@ -7,6 +7,9 @@ from sqlalchemy import or_, select
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import selectinload
 
+from .carousel import CAROUSEL_MEDIA_LOAD
+from .connections import PLATFORMS
+from .content import is_photo
 from .database import get_db
 from .events import publish_connection_event, publish_post_event
 from .models import Post, Publication, PublicationAttempt, SocialConnection, User, WebhookEvent
@@ -57,7 +60,7 @@ async def upload_post_webhook(
         "social_account_connected",
         "social_account_disconnected",
         "social_account_reauth_required",
-    } and profile_username and platform in {"tiktok", "instagram", "youtube", "facebook"}:
+    } and profile_username and platform in PLATFORMS:
         user = await db.scalar(select(User).where(User.upload_post_profile == profile_username))
         if user:
             connection = await db.scalar(
@@ -121,7 +124,7 @@ async def upload_post_webhook(
         post = await db.scalar(
             select(Post)
             .where(or_(*clauses))
-            .options(selectinload(Post.media), selectinload(Post.publications))
+            .options(selectinload(Post.media), CAROUSEL_MEDIA_LOAD, selectinload(Post.publications))
             .with_for_update()
         )
     if post:
@@ -130,7 +133,9 @@ async def upload_post_webhook(
         # the successful history row. Let the reconciler verify it before
         # exposing Retry or sending a failure email.
         for publication in post.publications:
-            if publication.status == "failed":
+            if publication.status == "failed" and (
+                not is_photo(post.media) or publication.provider_request_id or publication.provider_job_id
+            ):
                 publication.status = "publishing"
                 publication.error_code = "status_verification_pending"
                 publication.error_message = "Verifying the publishing result"

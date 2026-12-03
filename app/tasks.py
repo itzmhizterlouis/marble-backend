@@ -2,32 +2,47 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import subprocess
+import tempfile
 import time
+from contextlib import AsyncExitStack, asynccontextmanager
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
 from celery import Celery
 from celery.exceptions import CeleryError
-from sqlalchemy import func, or_, select, update
+from kombu.exceptions import OperationalError as BrokerError
+from sqlalchemy import and_, func, or_, select, update
 from sqlalchemy.exc import OperationalError
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import selectinload
 
+from .carousel import CAROUSEL_MEDIA_LOAD, post_media_assets, post_uses_media, retain_post_media_until
 from .config import get_settings
 from .content import (
     CompiledPlatformContent,
     ContentValidationError,
     compile_and_validate,
+    is_photo,
     validate_compiled_contents,
     validate_hashtag_count,
-    validate_video_platforms,
+    validate_post_media,
 )
 from .database import TaskSessionLocal
 from .events import publish_media_event, publish_post_event, publish_realtime_event
-from .media import create_thumbnail, probe_video, sha256_file
+from .media import (
+    LARGE_VIDEO_BYTES,
+    create_thumbnail,
+    probe_photo,
+    probe_video,
+    render_photo_jpeg,
+    sha256_file,
+)
 from .models import (
     AIGenerationJob,
     BillingEvent,
+    ClippingProject,
+    GeneratedClip,
     MediaAsset,
     Post,
     Publication,
@@ -39,6 +54,14 @@ from .models import (
     utcnow,
 )
 from .notifications import deliver_pending_notifications, queue_terminal_notification
+from .photo_schedule import (
+    ABSENCE_GRACE,
+    active_operation,
+    advance_photo_operation,
+    missing_job_result,
+    photo_operation,
+    utc,
+)
 from .providers import (
     ProviderError,
     UploadPostClient,
@@ -56,6 +79,7 @@ logger = logging.getLogger(__name__)
 celery_app = Celery("marble", broker=settings.redis_url, backend=settings.redis_url)
 celery_app.conf.update(
     task_routes={"marble.process_subtitles": {"queue": "subtitles"},
+                 "marble.run_clipping_project": {"queue": "clipping"},
                  "marble.run_analytics_refresh": {"queue": "analytics"}},
     task_acks_late=True,
     task_reject_on_worker_lost=True,
@@ -64,6 +88,7 @@ celery_app.conf.update(
         "reconcile-active-posts": {"task": "marble.reconcile_active", "schedule": 10.0},
         "reconcile-subtitles": {"task": "marble.reconcile_subtitles", "schedule": 60.0},
         "cleanup-expired-media": {"task": "marble.cleanup_media", "schedule": 3600.0},
+        "reconcile-clipping": {"task": "marble.reconcile_clipping", "schedule": 30.0},
         "deliver-post-notifications": {
             "task": "marble.deliver_post_notifications",
             "schedule": 30.0,
@@ -99,16 +124,39 @@ def filename_derived_title(title: str | None, filename: str) -> bool:
 
 def compile_post_content(post: Post, versions: list, media=None) -> list[CompiledPlatformContent]:
     try:
-        validate_video_platforms(media or post.media, [version.platform for version in versions])
+        media = media or post.media
+        validate_post_media(media, versions, photo_count=len(post_media_assets(post, media)))
         return compile_and_validate(
             shared_caption=post.caption,
             hashtags=post.hashtags or [],
             versions=versions,
             content_format_version=post.content_format_version or 1,
+            photo=is_photo(media),
         )
     except ContentValidationError as exc:
         message = next(iter(exc.field_errors.values()), str(exc))
         raise ProviderError("content_validation_failed", message, 422) from exc
+
+
+async def inspect_photo_asset(asset: MediaAsset) -> tuple[int, int, str, Path | None, str | None]:
+    async with materialize_object(
+        storage_backend=asset.storage_backend,
+        object_key=asset.object_key,
+        storage_path=asset.storage_path,
+        filename="photo.jpg" if asset.mime_type == "image/jpeg" else "photo.png",
+    ) as source:
+        width, height = await asyncio.to_thread(probe_photo, source, asset.mime_type)
+        checksum = await asyncio.to_thread(sha256_file, source)
+        if asset.storage_backend == "r2":
+            thumbnail = source.parent / "thumbnail.jpg"
+            await asyncio.to_thread(render_photo_jpeg, source, thumbnail, asset.mime_type, width=720, height=720)
+            storage = R2Storage(settings)
+            key = asset.thumbnail_key or storage.thumbnail_key(asset.user_id, asset.id)
+            await storage.put_file(thumbnail, key, "image/jpeg")
+            return width, height, checksum, None, key
+        thumbnail = settings.storage_root / "thumbnails" / f"{asset.id}.jpg"
+        await asyncio.to_thread(render_photo_jpeg, source, thumbnail, asset.mime_type, width=720, height=720)
+        return width, height, checksum, thumbnail, None
 
 
 async def _process_media(media_id: str) -> None:
@@ -117,10 +165,32 @@ async def _process_media(media_id: str) -> None:
         if not asset or asset.status not in {"processing", "uploaded"}:
             return
         asset.status = "processing"
+        maximum_duration = settings.clipping_max_duration_seconds if asset.purpose == "clipping" else 600
         await db.commit()
 
         try:
-            if asset.storage_backend == "r2":
+            if is_photo(asset):
+                width, height, checksum, thumbnail, thumbnail_key = await inspect_photo_asset(asset)
+                duration = None
+            elif asset.storage_backend == "r2" and (
+                asset.purpose == "clipping" or asset.size_bytes > LARGE_VIDEO_BYTES
+            ):
+                if not asset.object_key:
+                    raise ValueError("The uploaded video is no longer available")
+                storage = R2Storage(settings)
+                address = await storage.presign_download(asset.object_key)
+                # Inspect the private object with range requests instead of
+                # copying a multi-gigabyte source into Railway scratch space.
+                with tempfile.TemporaryDirectory(prefix="reverb-source-") as temporary:
+                    thumbnail = Path(temporary) / "thumbnail.jpg"
+                    duration, width, height = await asyncio.to_thread(probe_video, address)
+                    if not 1 <= duration <= maximum_duration or width <= 0 or height <= 0:
+                        raise ValueError("The video's duration or dimensions are not supported")
+                    await asyncio.to_thread(create_thumbnail, address, thumbnail)
+                    thumbnail_key = asset.thumbnail_key or storage.thumbnail_key(asset.user_id, asset.id)
+                    await storage.put_file(thumbnail, thumbnail_key, "image/jpeg")
+                checksum = None
+            elif asset.storage_backend == "r2":
                 if not asset.object_key:
                     raise ValueError("The uploaded video is no longer available")
                 storage = R2Storage(settings)
@@ -133,8 +203,8 @@ async def _process_media(media_id: str) -> None:
                     thumbnail = video_path.parent / f"{asset.id}.jpg"
                     checksum = await asyncio.to_thread(sha256_file, video_path)
                     duration, width, height = await asyncio.to_thread(probe_video, video_path)
-                    if duration < 1 or duration > 600:
-                        raise ValueError("Videos must be between 1 second and 10 minutes")
+                    if duration < 1 or duration > maximum_duration:
+                        raise ValueError("Video duration exceeds the allowed limit")
                     await asyncio.to_thread(create_thumbnail, video_path, thumbnail)
                     thumbnail_key = asset.thumbnail_key or storage.thumbnail_key(asset.user_id, asset.id)
                     await storage.put_file(thumbnail, thumbnail_key, "image/jpeg")
@@ -142,8 +212,8 @@ async def _process_media(media_id: str) -> None:
                 video_path = Path(asset.storage_path)
                 checksum = await asyncio.to_thread(sha256_file, video_path)
                 duration, width, height = await asyncio.to_thread(probe_video, video_path)
-                if duration < 1 or duration > 600:
-                    raise ValueError("Videos must be between 1 second and 10 minutes")
+                if duration < 1 or duration > maximum_duration:
+                    raise ValueError("Video duration exceeds the allowed limit")
                 thumbnail = settings.storage_root / "thumbnails" / f"{asset.id}.jpg"
                 await asyncio.to_thread(create_thumbnail, video_path, thumbnail)
                 thumbnail_key = None
@@ -151,14 +221,15 @@ async def _process_media(media_id: str) -> None:
             # Preserve the processing state so Celery can safely retry the same
             # idempotent validation job.
             raise
-        except (RuntimeError, ValueError, KeyError, OSError) as exc:
+        except (RuntimeError, ValueError, KeyError, IndexError, OSError, subprocess.SubprocessError):
             current = await db.get(MediaAsset, media_id)
             if current:
                 current.status = "failed"
                 current.delete_after = datetime.now(UTC) + timedelta(days=7)
                 await db.commit()
                 await publish_media_event(current.user_id, current.id)
-            logger.info("Media validation failed for %s: %s", media_id, exc)
+            # FFmpeg exceptions can contain a private R2 signed URL.
+            logger.info("Media validation failed for %s", media_id)
             return
 
         current = await db.get(MediaAsset, media_id)
@@ -204,7 +275,7 @@ def derive_post_status(post: Post) -> str:
     statuses = [item.status for item in post.publications]
     if not statuses:
         return post.status
-    if all(status == "scheduled" for status in statuses):
+    if "scheduled" in statuses and all(status in {"scheduled", "failed"} for status in statuses):
         return "scheduled"
     if any(status in {"scheduled", "queued", "publishing"} for status in statuses):
         return "publishing"
@@ -220,6 +291,7 @@ def post_state_signature(post: Post) -> tuple:
         post.status,
         post.provider_request_id,
         post.provider_job_id,
+        getattr(post, "schedule_operation", None),
         tuple(
             sorted(
                 (
@@ -250,6 +322,8 @@ def provider_result_status(result: dict) -> str:
     message = str(result.get("message", "")).lower()
     if raw == "completed":
         return "published"
+    if raw == "scheduled":
+        return "scheduled"
     # Upload-Post can report success=false while a platform result is
     # retryable. That state is non-terminal: the provider may still complete
     # the original request, so exposing a retry here can create a duplicate.
@@ -298,7 +372,10 @@ async def apply_provider_payload(post: Post, payload: dict) -> None:
         source_job_id = result.get("job_id") or payload.get("job_id")
         source_is_current = (
             (not source_request_id or publication.provider_request_id == source_request_id)
-            and (not source_job_id or publication.provider_job_id == source_job_id)
+            and (not source_job_id or publication.provider_job_id == source_job_id or (
+                is_photo(post.media) and source_request_id
+                and publication.provider_request_id == source_request_id and not publication.provider_job_id
+            ))
         )
         # A late callback from an older attempt may confirm success, but it must
         # never demote a newer attempt or a post that is already live.
@@ -307,6 +384,12 @@ async def apply_provider_payload(post: Post, payload: dict) -> None:
         ):
             continue
         publication.status = next_status
+        if source_is_current and source_job_id and not publication.provider_job_id:
+            publication.provider_job_id = source_job_id
+            if is_photo(post.media) and source_request_id:
+                for sibling in post.publications:
+                    if sibling.provider_request_id == source_request_id and not sibling.provider_job_id:
+                        sibling.provider_job_id = source_job_id
         if next_status == "published":
             if source_request_id:
                 publication.provider_request_id = source_request_id
@@ -327,9 +410,9 @@ async def apply_provider_payload(post: Post, payload: dict) -> None:
             publication.published_at = utcnow()
     post.status = derive_post_status(post)
     if post.status == "published":
-        post.media.delete_after = utcnow() + timedelta(hours=24)
+        retain_post_media_until(post, utcnow() + timedelta(hours=24))
     elif post.status in {"failed", "partially_published"}:
-        post.media.delete_after = utcnow() + timedelta(days=7)
+        retain_post_media_until(post, utcnow() + timedelta(days=7))
     newly_published = {
         item.platform for item in post.publications if item.status == "published"
     } - previously_published
@@ -371,6 +454,248 @@ async def record_provider_attempt(
     )
 
 
+@asynccontextmanager
+async def publication_video_source(media, *, scheduled: bool):
+    if not scheduled and media.storage_backend == "r2" and media.size_bytes > LARGE_VIDEO_BYTES:
+        if not media.object_key:
+            raise StorageError("Media object key is missing")
+        yield await R2Storage(settings).presign_download(media.object_key, ttl_seconds=3600)
+        return
+    # Send scheduled media as a file so it remains available when the job runs.
+    async with materialize_object(
+        storage_backend=media.storage_backend,
+        object_key=media.object_key,
+        storage_path=media.storage_path,
+        filename=media.original_name,
+    ) as path:
+        yield path
+
+
+async def submit_post_media(
+    client: UploadPostClient,
+    post: Post,
+    media,
+    contents: list[CompiledPlatformContent],
+    *,
+    post_id: str,
+    scheduled_at: str | None,
+    timezone: str | None,
+    facebook_page_id: str | None,
+    request_id: str,
+    idempotency_key: str | None = None,
+) -> dict:
+    versions = [
+        {"platform": content.platform, "caption": content.caption, "title": content.title}
+        for content in contents
+    ]
+    submission = dict(
+        profile=post.user.upload_post_profile, post_id=post_id,
+        revision=post.schedule_revision, versions=versions, scheduled_at=scheduled_at,
+        timezone=timezone, facebook_page_id=facebook_page_id, request_id=request_id,
+    )
+    if not is_photo(media):
+        async with publication_video_source(media, scheduled=bool(scheduled_at)) as path:
+            return await client.publish_video(video_path=path, **submission)
+
+    tiktok = next((version for version in versions if version["platform"] == "tiktok"), None)
+    if tiktok is not None:
+        from .connections import tiktok_photo_privacy_options
+
+        connection = next((item for item in post.user.connections if item.platform == "tiktok"), None)
+        source_version = next(item for item in post.versions if item.platform == "tiktok")
+        privacy = (source_version.options or {}).get("photo_privacy_level")
+        if (not connection or connection.status != "connected" or connection.reauth_required
+                or "photo_privacy" not in (connection.capabilities or [])):
+            raise ProviderError("tiktok_reconnect_required", "Reconnect TikTok to choose photo privacy", 409)
+        try:
+            allowed = await tiktok_photo_privacy_options(post.user.upload_post_profile)
+        except ProviderError as exc:
+            raise ProviderError(
+                "tiktok_settings_unavailable", "Could not check TikTok photo privacy. Try again.",
+                exc.status_code,
+            ) from exc
+        if privacy not in allowed:
+            raise ProviderError("tiktok_privacy_unavailable", "Choose an available TikTok photo privacy setting", 422)
+        tiktok["photo_privacy_level"] = privacy
+    linkedin_page_id = next(
+        (item.target_page_id for item in post.user.connections if item.platform == "linkedin"), None,
+    )
+    if idempotency_key:
+        submission["idempotency_key"] = idempotency_key
+    photos = []
+    async with AsyncExitStack() as sources:
+        for index, asset in enumerate(post_media_assets(post, media)):
+            mime_type = asset.mime_type
+            suffix = "jpg" if mime_type == "image/jpeg" else "png"
+            name = getattr(asset, "id", f"photo-{index}")
+            path = await sources.enter_async_context(materialize_object(
+                storage_backend=asset.storage_backend, object_key=asset.object_key,
+                storage_path=asset.storage_path, filename=f"{name}.{suffix}",
+            ))
+            if mime_type == "image/png" and tiktok is not None:
+                temporary = sources.enter_context(tempfile.TemporaryDirectory(prefix="reverb-photo-"))
+                output = Path(temporary) / f"{name}.jpg"
+                landscape = (asset.width or 0) > (asset.height or 0)
+                width, height = (1920, 1080) if landscape else (1080, 1920)
+                try:
+                    await asyncio.to_thread(render_photo_jpeg, path, output, mime_type, width=width, height=height)
+                except (OSError, ValueError, subprocess.SubprocessError) as exc:
+                    raise ProviderError("invalid_photo", "Could not prepare the photo for TikTok", 422) from exc
+                if output.stat().st_size > 4_000_000:
+                    raise ProviderError("invalid_photo", "The converted photo exceeds 4 MB", 422)
+                path, mime_type = output, "image/jpeg"
+            photos.append((path, mime_type))
+        return await client.publish_photo(
+            photos=photos, linkedin_page_id=linkedin_page_id, **submission,
+        )
+
+
+def unclaimed_photo_platforms(post: Post) -> set[str]:
+    scheduled = post.publish_mode == "scheduled"
+    initial_status = "scheduled" if scheduled else "queued"
+    platforms = set()
+    for tiktok in (False, True):
+        group = [item for item in post.publications if (item.platform == "tiktok") == tiktok]
+        # A partial callback belongs to the whole provider request. Reconcile
+        # that group rather than resending only its unconfirmed destinations.
+        if all(
+            item.status == initial_status and not item.provider_job_id and not item.attempts and not item.error_code
+            and (scheduled or not item.provider_request_id)
+            for item in group
+        ):
+            platforms.update(item.platform for item in group)
+    return platforms
+
+
+def photo_submission_started(post: Post) -> bool:
+    return any(
+        item.attempts or item.provider_request_id or item.provider_job_id or item.error_code == "retry_pending"
+        or item.status != "queued"
+        for item in post.publications
+    )
+
+
+def link_photo_request_to_siblings(post: Post) -> None:
+    if post.publish_mode == "scheduled":
+        return
+    expected_request_id = upload_request_id(post.id, post.schedule_revision)
+    regular = [item for item in post.publications if item.platform != "tiktok"]
+    # The first worker can lose its transaction after this shared request was
+    # accepted. A matching callback may have populated only one destination.
+    accepted = next((item for item in regular if item.provider_request_id == expected_request_id or (
+        item.provider_job_id and not item.provider_request_id and not item.attempts
+    )), None)
+    if not accepted:
+        return
+    for item in regular:
+        if (item.status == "queued" and not item.attempts and not item.error_code
+                and not item.provider_request_id and not item.provider_job_id):
+            item.provider_request_id = accepted.provider_request_id or expected_request_id
+            item.provider_job_id = accepted.provider_job_id
+
+
+async def publish_photo_groups(db: AsyncSession, post: Post, platform: str | None = None) -> None:
+    scheduled = post.publish_mode == "scheduled"
+    if platform is not None:
+        versions = [item for item in post.versions if item.platform == platform]
+    else:
+        platforms = unclaimed_photo_platforms(post)
+        versions = [item for item in post.versions if item.platform in platforms]
+    if not versions:
+        return
+    contents = compile_post_content(post, versions, post.media)
+    regular = [item for item in contents if item.platform != "tiktok"]
+    tiktok = [item for item in contents if item.platform == "tiktok"]
+    scheduled_at = post.scheduled_at_utc if scheduled else None
+    if scheduled_at and scheduled_at.tzinfo is None:
+        scheduled_at = scheduled_at.replace(tzinfo=UTC)
+    facebook_page_id = next(
+        (item.target_page_id for item in post.user.connections if item.platform == "facebook"), None,
+    )
+    client = UploadPostClient()
+    # The caller holds the post lock until both submissions are recorded. A
+    # worker restart reuses each group's key even if the response was lost.
+    for group, key in ((regular, post.id), (tiktok, f"{post.id}:tiktok-photo")):
+        if not group:
+            continue
+        request_id = upload_request_id(key, post.schedule_revision)
+        idempotency_key = upload_idempotency_key(key, post.schedule_revision)
+        by_platform = {item.platform: item for item in group}
+        targets = [item for item in post.publications if item.platform in by_platform]
+        for publication in targets:
+            content = by_platform[publication.platform]
+            publication.attempts += 1
+            publication.submitted_caption = content.caption
+            publication.submitted_title = content.title
+            publication.submitted_hashtags = content.hashtags
+        job_id = None
+        attempt_status = "submitted"
+        try:
+            now = utcnow()
+            # A pristine row can also mean the worker sent its request and
+            # lost the transaction. Don't resend past Upload-Post's key window.
+            replay_window_elapsed = platform is None and any(
+                now - utc(item.created_at) >= timedelta(hours=23) for item in targets
+            )
+            if replay_window_elapsed or (scheduled and (not scheduled_at or scheduled_at <= now)):
+                raise ProviderError(
+                    "provider_unavailable", "Waiting to verify whether the photo post was accepted", 503,
+                )
+            response = await submit_post_media(
+                client, post, post.media, group, post_id=post.id,
+                scheduled_at=scheduled_at.isoformat() if scheduled_at else None,
+                timezone=post.schedule_timezone, facebook_page_id=facebook_page_id,
+                request_id=request_id, idempotency_key=idempotency_key,
+            )
+            request_id = response.get("request_id") or request_id
+            job_id = response.get("job_id")
+            if scheduled and not job_id:
+                raise ProviderError("provider_invalid_response", "Awaiting the scheduled photo job ID")
+            for publication in targets:
+                publication.provider_request_id = request_id
+                publication.provider_job_id = job_id
+                publication.error_code = publication.error_message = None
+            if not scheduled:
+                await apply_provider_payload(post, response)
+            mark_connections_used(post, set(by_platform))
+        except (ProviderError, StorageError) as exc:
+            if isinstance(exc, StorageError):
+                exc = ProviderError("storage_unavailable", "Reverb could not retrieve the photo", 503)
+            uncertain = exc.code.lower() in {
+                "provider_invalid_response", "idempotency_key_in_use", "provider_http_409",
+            } or (
+                exc.status_code >= 500 and exc.code not in {
+                    "tiktok_settings_unavailable", "storage_unavailable", "media_unavailable", "provider_not_configured",
+                }
+            )
+            attempt_status = "unknown" if uncertain else "failed"
+            if not uncertain:
+                request_id = None
+            for publication in targets:
+                publication.provider_request_id = request_id
+                publication.status = ("scheduled" if scheduled else "publishing") if uncertain else "failed"
+                publication.error_code = exc.code
+                publication.error_message = str(exc)
+        for publication in targets:
+            await record_provider_attempt(
+                db, publication, kind="targeted_retry" if platform else "initial", request_id=request_id, job_id=job_id,
+                idempotency_key=idempotency_key, status=attempt_status,
+            )
+        post.provider_request_id = post.provider_request_id or request_id
+        post.provider_job_id = post.provider_job_id or job_id
+    post.status = derive_post_status(post)
+    if scheduled and post.status == "failed":
+        post.status = "draft"
+    retain_post_media_until(post, (
+        utcnow() + timedelta(hours=24) if post.status == "published"
+        else utcnow() + timedelta(days=7) if post.status in {"draft", "failed", "partially_published"}
+        else None
+    ))
+    await queue_terminal_notification(db, post)
+    await db.commit()
+    await publish_post_event(post.user_id, post.id)
+
+
 async def _publish_post(post_id: str) -> None:
     async with TaskSessionLocal() as db:
         post = await db.scalar(
@@ -379,12 +704,16 @@ async def _publish_post(post_id: str) -> None:
             .options(
                 selectinload(Post.user).selectinload(User.connections),
                 selectinload(Post.media),
+                CAROUSEL_MEDIA_LOAD,
                 selectinload(Post.versions),
                 selectinload(Post.publications),
             )
             .with_for_update()
         )
-        if not post or post.status not in {"queued", "scheduled", "publishing"}:
+        if not post or active_operation(post) or post.status not in {"queued", "scheduled", "publishing"}:
+            return
+        if is_photo(post.media):
+            await publish_photo_groups(db, post)
             return
         if post.provider_request_id or post.provider_job_id:
             return
@@ -421,30 +750,14 @@ async def _publish_post(post_id: str) -> None:
                 publication.submitted_caption = content.caption
                 publication.submitted_title = content.title
                 publication.submitted_hashtags = content.hashtags
-            async with materialize_object(
-                storage_backend=video.storage_backend,
-                object_key=video.object_key,
-                storage_path=video.storage_path,
-                filename=video.original_name,
-            ) as video_path:
-                response = await UploadPostClient().publish_video(
-                    profile=post.user.upload_post_profile,
-                    video_path=video_path,
-                    post_id=post.id,
-                    revision=post.schedule_revision,
-                    versions=[
-                        {
-                            "platform": item.platform,
-                            "caption": item.caption,
-                            "title": item.title,
-                        }
-                        for item in compiled_versions
-                    ],
-                    scheduled_at=post.scheduled_at_utc.isoformat() if post.scheduled_at_utc else None,
-                    timezone=post.schedule_timezone,
-                    facebook_page_id=facebook_page_id,
-                    request_id=expected_request_id,
-                )
+            response = await submit_post_media(
+                UploadPostClient(), post, video, compiled_versions,
+                post_id=post.id,
+                scheduled_at=post.scheduled_at_utc.isoformat() if post.scheduled_at_utc else None,
+                timezone=post.schedule_timezone,
+                facebook_page_id=facebook_page_id,
+                request_id=expected_request_id,
+            )
             post.provider_request_id = response.get("request_id") or expected_request_id
             post.provider_job_id = response.get("job_id")
             if post.publish_mode == "scheduled" and not post.provider_job_id:
@@ -508,9 +821,47 @@ def publish_post(post_id: str) -> None:
 
 
 def publication_reference(post: Post, publication: Publication) -> tuple[str | None, str | None]:
-    if publication.provider_request_id or publication.provider_job_id:
+    if publication.provider_request_id or publication.provider_job_id or is_photo(getattr(post, "media", None)):
         return publication.provider_request_id, publication.provider_job_id
     return post.provider_request_id, post.provider_job_id
+
+
+def scheduled_job_ids(post: Post) -> tuple[str, ...]:
+    jobs = {item.provider_job_id for item in post.publications if item.provider_job_id}
+    if post.provider_job_id:
+        jobs.add(post.provider_job_id)
+    return tuple(sorted(jobs))
+
+
+def has_pending_schedule_submission(post: Post) -> bool:
+    return bool(active_operation(post)) or not scheduled_job_ids(post) or (
+        is_photo(post.media)
+        and any(item.status == "scheduled" and not item.provider_job_id for item in post.publications)
+    )
+
+
+async def cancel_provider_schedules(db: AsyncSession, post: Post, client: UploadPostClient) -> None:
+    cancelled = set()
+    try:
+        for job_id in scheduled_job_ids(post):
+            await client.cancel_schedule(job_id)
+            cancelled.add(job_id)
+    except ProviderError:
+        if cancelled:
+            remaining = [item for item in post.publications if item.provider_job_id not in cancelled]
+            primary = next((item for item in remaining if item.provider_job_id), None)
+            post.provider_job_id = primary.provider_job_id if primary else None
+            post.provider_request_id = primary.provider_request_id if primary else None
+            for item in post.publications:
+                if item.provider_job_id in cancelled:
+                    item.provider_job_id = item.provider_request_id = None
+                    item.status = "failed"
+                    item.error_code = "schedule_cancelled"
+                    item.error_message = "This destination was cancelled. Other destinations may still be scheduled."
+            post.status = derive_post_status(post)
+            await db.commit()
+            await publish_post_event(post.user_id, post.id)
+        raise
 
 
 async def recover_publication_history(post: Post, publication: Publication, client: UploadPostClient) -> bool:
@@ -534,20 +885,287 @@ async def recover_publication_history(post: Post, publication: Publication, clie
     return False
 
 
+async def pending_photo_retry(db: AsyncSession, publication: Publication) -> PublicationAttempt | None:
+    return await db.scalar(
+        select(PublicationAttempt).where(
+            PublicationAttempt.publication_id == publication.id,
+            PublicationAttempt.kind == "photo_retry",
+            PublicationAttempt.provider_request_id == publication.provider_request_id,
+            PublicationAttempt.status.in_(["submitting", "unknown"]),
+        ).order_by(PublicationAttempt.created_at.desc()).limit(1)
+    )
+
+
+async def send_photo_retry_attempt(
+    db: AsyncSession, post: Post, publication: Publication, attempt: PublicationAttempt, *, fresh: bool = False,
+) -> None:
+    """The caller holds the post lock; every replay uses the durable identity."""
+    client = UploadPostClient()
+    if not fresh:
+        try:
+            if await recover_publication_history(post, publication, client):
+                attempt.status = "submitted"
+                await queue_terminal_notification(db, post)
+                await db.commit()
+                await publish_post_event(post.user_id, post.id)
+                return
+            try:
+                payload = await client.status(
+                    request_id=attempt.provider_request_id, job_id=attempt.provider_job_id,
+                )
+            except ProviderError as exc:
+                if exc.status_code != 404:
+                    raise
+            else:
+                # An existing request, even without platform results yet, must
+                # finish through reconciliation rather than another upload.
+                await apply_provider_payload(post, {
+                    "results": [item for item in normalized_results(payload)
+                                if item.get("platform") == publication.platform],
+                    "request_id": payload.get("request_id") or attempt.provider_request_id,
+                    "job_id": payload.get("job_id") or attempt.provider_job_id,
+                })
+                attempt.status = "submitted"
+                await queue_terminal_notification(db, post)
+                await db.commit()
+                await publish_post_event(post.user_id, post.id)
+                return
+        except ProviderError:
+            attempt.updated_at = utcnow()
+            await db.commit()
+            return
+    # Upload-Post retains idempotency keys for 24 hours. Never replay an
+    # uncertain POST after that window, even if history is still empty.
+    if utcnow() - utc(attempt.created_at) >= timedelta(hours=23):
+        publication.error_code = "status_verification_pending"
+        publication.error_message = "Waiting to verify the photo retry; it will not be sent again."
+        attempt.updated_at = utcnow()
+        await db.commit()
+        await publish_post_event(post.user_id, post.id)
+        return
+    platform = publication.platform
+    version = next(item for item in post.versions if item.platform == platform)
+    try:
+        content = compile_post_content(post, [version], post.media)[0]
+        publication.submitted_caption = content.caption
+        publication.submitted_title = content.title
+        publication.submitted_hashtags = content.hashtags
+        payload = await submit_post_media(
+            client, post, post.media, [content], post_id=f"{post.id}:{platform}:retry",
+            scheduled_at=None, timezone=None,
+            facebook_page_id=next(
+                (item.target_page_id for item in post.user.connections if item.platform == "facebook"), None,
+            ),
+            request_id=attempt.provider_request_id, idempotency_key=attempt.idempotency_key,
+        )
+        publication.provider_request_id = payload.get("request_id") or attempt.provider_request_id
+        publication.provider_job_id = payload.get("job_id")
+        attempt.provider_request_id = publication.provider_request_id
+        attempt.provider_job_id = publication.provider_job_id
+        attempt.status = "submitted"
+        publication.error_code = publication.error_message = None
+        mark_connections_used(post, {platform})
+        await apply_provider_payload(post, payload)
+    except StorageError:
+        # This happens before sending; retain the same attempt for beat recovery.
+        publication.error_code = "storage_unavailable"
+        publication.error_message = "The photos could not be retrieved for retry"
+    except ProviderError as exc:
+        uncertain = exc.status_code >= 500 or exc.code in {
+            "provider_unavailable", "provider_invalid_response", "provider_http_409",
+        } or exc.code.upper() == "IDEMPOTENCY_KEY_IN_USE"
+        attempt.status = "unknown" if uncertain else "failed"
+        publication.status = "publishing" if uncertain else "failed"
+        publication.error_code = exc.code
+        publication.error_message = str(exc)
+    attempt.updated_at = utcnow()
+    post.status = derive_post_status(post)
+    await queue_terminal_notification(db, post)
+    await db.commit()
+    await publish_post_event(post.user_id, post.id)
+
+
+async def retry_photo_platform(db: AsyncSession, post: Post, publication: Publication) -> None:
+    attempt = await pending_photo_retry(db, publication)
+    if attempt:
+        if utcnow() - utc(attempt.updated_at) >= CLAIMED_QUEUE_TIMEOUT:
+            await send_photo_retry_attempt(db, post, publication, attempt)
+        return
+    if publication.status != "queued" or publication.error_code != "retry_pending":
+        return
+    client = UploadPostClient()
+    publication.error_code = publication.error_message = None
+    try:
+        if await recover_publication_history(post, publication, client):
+            await queue_terminal_notification(db, post)
+            await db.commit()
+            await publish_post_event(post.user_id, post.id)
+            return
+        request_id, job_id = publication_reference(post, publication)
+        if request_id or job_id:
+            try:
+                payload = await client.status(request_id=request_id, job_id=job_id)
+            except ProviderError as exc:
+                if exc.status_code != 404:
+                    raise
+            else:
+                result = next((item for item in normalized_results(payload)
+                               if item.get("platform") == publication.platform), None)
+                if not result:
+                    raise ProviderError("status_verification_pending", "Waiting to verify the original photo")
+                await apply_provider_payload(post, {
+                    "results": [result],
+                    "request_id": payload.get("request_id") or request_id,
+                    "job_id": payload.get("job_id") or job_id,
+                })
+                if publication.status not in {"failed", "action_required"}:
+                    await queue_terminal_notification(db, post)
+                    await db.commit()
+                    await publish_post_event(post.user_id, post.id)
+                    return
+    except ProviderError:
+        publication.status = "queued"
+        publication.error_code = "retry_pending"
+        publication.error_message = "Waiting to verify the original photo before retrying"
+        publication.updated_at = utcnow()
+        post.status = derive_post_status(post)
+        await db.commit()
+        await publish_post_event(post.user_id, post.id)
+        return
+
+    retry_post_id = f"{post.id}:{publication.platform}:retry"
+    request_id = upload_request_id(retry_post_id, post.schedule_revision)
+    retry_key = upload_idempotency_key(retry_post_id, post.schedule_revision)
+    publication.status = "publishing"
+    publication.attempts += 1
+    publication.error_code = publication.error_message = None
+    publication.provider_request_id = request_id
+    publication.provider_job_id = None
+    await record_provider_attempt(
+        db, publication, kind="photo_retry", request_id=request_id, job_id=None,
+        idempotency_key=retry_key, status="submitting",
+    )
+    post.status = derive_post_status(post)
+    await db.commit()
+    # Committing the claim releases its row lock. Reacquire it before POST so
+    # concurrent delivery or a callback cannot race this send.
+    platform = publication.platform
+    post = await db.scalar(
+        select(Post).where(Post.id == post.id).options(
+            selectinload(Post.media), CAROUSEL_MEDIA_LOAD, selectinload(Post.publications),
+            selectinload(Post.versions), selectinload(Post.user).selectinload(User.connections),
+        ).with_for_update().execution_options(populate_existing=True)
+    )
+    if not post or active_operation(post):
+        return
+    publication = next((item for item in post.publications if item.platform == platform), None)
+    if not publication:
+        return
+    attempt = await pending_photo_retry(db, publication)
+    if attempt and publication.status == "publishing":
+        await send_photo_retry_attempt(db, post, publication, attempt, fresh=True)
+
+
+async def recover_photo_retries(db: AsyncSession, post: Post) -> bool:
+    if not is_photo(post.media):
+        return False
+    for publication in post.publications:
+        if publication.status == "queued" and publication.error_code == "retry_pending":
+            if utcnow() - utc(publication.updated_at) < UNCLAIMED_QUEUE_TIMEOUT:
+                continue
+            publication.updated_at = utcnow()
+            await db.commit()
+            try:
+                retry_platform.delay(post.id, publication.platform)
+            except (CeleryError, BrokerError, OSError):
+                logger.warning("Could not redispatch photo retry for %s/%s", post.id, publication.platform)
+            return True
+        if publication.status == "publishing":
+            attempt = await pending_photo_retry(db, publication)
+            if attempt and utcnow() - utc(attempt.updated_at) >= CLAIMED_QUEUE_TIMEOUT:
+                await send_photo_retry_attempt(db, post, publication, attempt)
+                return True
+    return False
+
+
+async def recover_photo_schedule_job(
+    db: AsyncSession, client: UploadPostClient, post: Post, platforms: set[str],
+) -> str | None:
+    profile = await db.scalar(select(User.upload_post_profile).where(User.id == post.user_id))
+    scheduled_at = post.scheduled_at_utc
+    if scheduled_at.tzinfo is None:
+        scheduled_at = scheduled_at.replace(tzinfo=UTC)
+    result = await client.list_schedules(
+        profile, (scheduled_at - timedelta(seconds=1)).isoformat(),
+        (scheduled_at + timedelta(seconds=1)).isoformat(),
+    )
+    matches = [
+        job["job_id"] for job in result.get("scheduled_posts", [])
+        if job.get("external_id") == post.id and set(job.get("platforms") or []) == platforms
+        and job.get("job_id")
+    ]
+    if len(matches) > 1 or result.get("total", 0) > len(result.get("scheduled_posts", [])):
+        raise ProviderError("schedule_lookup_incomplete", "Awaiting confirmation of the photo schedule")
+    return matches[0] if len(matches) == 1 else None
+
+
 async def _reconcile_post(post_id: str) -> None:
     async with TaskSessionLocal() as db:
         post = await db.scalar(
             select(Post).where(Post.id == post_id)
-            .options(selectinload(Post.media), selectinload(Post.publications))
-            .with_for_update()
+            .options(
+                selectinload(Post.media), CAROUSEL_MEDIA_LOAD, selectinload(Post.publications), selectinload(Post.versions),
+                selectinload(Post.user).selectinload(User.connections),
+            )
+            .with_for_update(skip_locked=True)
         )
         if not post:
             return
         before = post_state_signature(post)
         client = UploadPostClient()
+        operation = active_operation(post)
+        if operation:
+            await advance_photo_operation(db, post, client)
+            await db.commit()
+            if post_state_signature(post) != before:
+                await publish_post_event(post.user_id, post.id)
+            if operation.get("access_expired") and post.status == "draft":
+                from .email import send_access_expired_email
+                try:
+                    await send_access_expired_email(post.user.email, post.user.name, 1)
+                except Exception:
+                    logger.warning("Could not deliver access-expiry email to %s", post.user_id, exc_info=True)
+            return
+        if await recover_photo_retries(db, post):
+            return
+        photo = is_photo(post.media)
+        unclaimed: set[str] = set()
+        if photo and post.publish_mode == "scheduled":
+            for item in post.publications:
+                if item.status != "scheduled" or item.error_code != "retry_pending":
+                    continue
+                age = utcnow() - utc(item.updated_at)
+                if age < UNCLAIMED_QUEUE_TIMEOUT:
+                    continue
+                if utcnow() < utc(post.scheduled_at_utc) and age < timedelta(hours=23):
+                    await publish_photo_groups(db, post, item.platform)
+                    return
+                item.error_code = "provider_unavailable"
+                item.error_message = "Waiting to verify the outcome of the scheduled retry."
+        if photo:
+            link_photo_request_to_siblings(post)
+            unclaimed = unclaimed_photo_platforms(post)
+            if any(
+                item.platform in unclaimed and utcnow() - utc(item.updated_at) >= UNCLAIMED_QUEUE_TIMEOUT
+                for item in post.publications
+            ):
+                await publish_photo_groups(db, post)
+                return
         # Poll each destination's CURRENT attempt, not an obsolete parent request.
         references = {publication_reference(post, p) for p in post.publications
-                      if p.status != "published" and p.error_code != "retry_pending"}
+                      if p.status != "published" and p.error_code != "retry_pending"
+                      and p.platform not in unclaimed
+                      and (not photo or any(publication_reference(post, p)))}
         uncertain = set()
         for request_id, job_id in references:
             targets = {p.platform for p in post.publications
@@ -556,9 +1174,36 @@ async def _reconcile_post(post_id: str) -> None:
             if not request_id and not job_id:
                 uncertain.update(targets)
                 continue
+            scheduled_targets = [
+                item for item in post.publications
+                if item.platform in targets and item.status == "scheduled"
+            ]
+            if photo and scheduled_targets and not job_id:
+                outcome = await missing_job_result(
+                    db, client, post, scheduled_targets,
+                    not_before=max(utc(item.updated_at) for item in scheduled_targets) + ABSENCE_GRACE,
+                )
+                if outcome == "absent":
+                    for item in scheduled_targets:
+                        item.provider_request_id = None
+                        item.status = "failed"
+                        item.error_code = "schedule_not_registered"
+                        item.error_message = "This destination was not scheduled. You can retry it."
+                elif outcome == "found":
+                    post.provider_job_id = post.provider_job_id or scheduled_targets[0].provider_job_id
+                elif outcome == "unavailable":
+                    for item in scheduled_targets:
+                        item.status = "publishing"
+                        item.error_code = "status_verification_pending"
+                        item.error_message = "Waiting to verify whether this destination published."
+                continue
             try:
-                payload = await client.status(request_id=request_id, job_id=job_id)
+                payload = await client.status(
+                    request_id=None if photo and job_id else request_id, job_id=job_id,
+                )
             except ProviderError:
+                payload = {}
+            if not payload:
                 uncertain.update(targets)
                 continue
             uncertain.update(targets - {r.get("platform") for r in normalized_results(payload)})
@@ -568,6 +1213,14 @@ async def _reconcile_post(post_id: str) -> None:
         for publication in post.publications:
             if publication.status == "published" or publication.error_code == "retry_pending":
                 continue
+            if photo and publication.status == "failed" and not any(publication_reference(post, publication)):
+                continue
+            if photo and publication.status == "scheduled" and post.scheduled_at_utc:
+                scheduled_at = post.scheduled_at_utc
+                if scheduled_at.tzinfo is None:
+                    scheduled_at = scheduled_at.replace(tzinfo=UTC)
+                if scheduled_at > utcnow():
+                    continue
             # Consult history on terminal failures and uncertain status responses.
             if publication.status == "failed" or publication.platform in uncertain:
                 try:
@@ -577,6 +1230,9 @@ async def _reconcile_post(post_id: str) -> None:
                     publication.error_code = "status_verification_pending"
                     publication.error_message = "Waiting to verify the publishing result"
         post.status = derive_post_status(post)
+        if photo and post.status != before[0] and post.status in {"failed", "partially_published", "published"}:
+            lifetime = timedelta(hours=24) if post.status == "published" else timedelta(days=7)
+            retain_post_media_until(post, utcnow() + lifetime)
         await queue_terminal_notification(db, post)
         await db.commit()
         if post_state_signature(post) != before:
@@ -596,15 +1252,23 @@ async def _retry_platform(post_id: str, platform: str) -> None:
             .options(
                 selectinload(Post.user).selectinload(User.connections),
                 selectinload(Post.media),
+                CAROUSEL_MEDIA_LOAD,
                 selectinload(Post.versions),
                 selectinload(Post.publications),
             )
             .with_for_update()
         )
-        if not post:
+        if not post or active_operation(post):
             return
         publication = next((item for item in post.publications if item.platform == platform), None)
         version = next((item for item in post.versions if item.platform == platform), None)
+        if (publication and version and is_photo(post.media) and post.publish_mode == "scheduled"
+                and publication.status == "scheduled" and publication.error_code == "retry_pending"):
+            await publish_photo_groups(db, post, platform)
+            return
+        if publication and version and is_photo(post.media):
+            await retry_photo_platform(db, post, publication)
+            return
         if not publication or not version or publication.status != "queued":
             return
         publication.error_code = publication.error_message = None
@@ -723,8 +1387,8 @@ async def _retry_platform(post_id: str, platform: str) -> None:
                                     hashtags=publication.submitted_hashtags or [],
                                 )
                                 if validate_snapshot:
-                                    validate_snapshot([snapshot])
-                                    validate_video_platforms(post.media, [platform])
+                                    validate_snapshot([snapshot], photo=is_photo(post.media))
+                                    validate_post_media(post.media, [version], photo_count=len(post_media_assets(post)))
                                 else:
                                     validate_hashtag_count(snapshot)
                             except ContentValidationError as exc:
@@ -801,29 +1465,11 @@ async def _retry_platform(post_id: str, platform: str) -> None:
             publication.submitted_caption = compiled_version.caption
             publication.submitted_title = compiled_version.title
             publication.submitted_hashtags = compiled_version.hashtags
-            async with materialize_object(
-                storage_backend=video.storage_backend,
-                object_key=video.object_key,
-                storage_path=video.storage_path,
-                filename=video.original_name,
-            ) as video_path:
-                payload = await client.publish_video(
-                    profile=post.user.upload_post_profile,
-                    video_path=video_path,
-                    post_id=retry_post_id,
-                    revision=post.schedule_revision,
-                    versions=[
-                        {
-                            "platform": compiled_version.platform,
-                            "caption": compiled_version.caption,
-                            "title": compiled_version.title,
-                        }
-                    ],
-                    scheduled_at=None,
-                    timezone=None,
-                    facebook_page_id=facebook_page_id,
-                    request_id=expected_request_id,
-                )
+            payload = await submit_post_media(
+                client, post, video, [compiled_version], post_id=retry_post_id,
+                scheduled_at=None, timezone=None, facebook_page_id=facebook_page_id,
+                request_id=expected_request_id,
+            )
             publication.provider_request_id = payload.get("request_id") or expected_request_id
             publication.provider_job_id = payload.get("job_id")
             mark_connections_used(post, {platform})
@@ -875,7 +1521,7 @@ async def _fail_platform_retry(post_id: str, platform: str) -> None:
         post = await db.scalar(
             select(Post)
             .where(Post.id == post_id)
-            .options(selectinload(Post.publications), selectinload(Post.media))
+            .options(selectinload(Post.publications), selectinload(Post.media), CAROUSEL_MEDIA_LOAD)
         )
         if not post:
             return
@@ -886,7 +1532,7 @@ async def _fail_platform_retry(post_id: str, platform: str) -> None:
         publication.error_code = "storage_unavailable"
         publication.error_message = "Reverb could not retrieve the video after several attempts"
         post.status = derive_post_status(post)
-        post.media.delete_after = utcnow() + timedelta(days=7)
+        retain_post_media_until(post, utcnow() + timedelta(days=7))
         await queue_terminal_notification(db, post)
         await db.commit()
         await publish_post_event(post.user_id, post.id)
@@ -909,15 +1555,24 @@ async def _reconcile_active() -> None:
         posts = list(
             await db.scalars(
                 select(Post)
-                .where(Post.status.in_(["scheduled", "publishing", "queued"]))
-                .options(selectinload(Post.media), selectinload(Post.publications))
+                .where(or_(
+                    Post.status.in_(["scheduled", "publishing", "queued"]),
+                    and_(
+                        Post.schedule_operation["kind"].as_string().is_not(None),
+                        Post.schedule_operation["error"].as_string().is_(None),
+                    ),
+                ))
+                .options(selectinload(Post.media), selectinload(Post.publications), CAROUSEL_MEDIA_LOAD)
             )
         )
         reconcile_ids: list[str] = []
         redispatch_ids: list[str] = []
         failed_posts: list[tuple[str, str]] = []
         for post in posts:
-            if post.provider_request_id or post.provider_job_id:
+            photo_recovery = is_photo(post.media) and (
+                post.publish_mode == "scheduled" or photo_submission_started(post)
+            )
+            if active_operation(post) or post.provider_request_id or post.provider_job_id or photo_recovery:
                 reconcile_ids.append(post.id)
                 continue
             attempts = max((item.attempts for item in post.publications), default=0)
@@ -935,7 +1590,7 @@ async def _reconcile_active() -> None:
                                 "Reverb could not hand this post to the publishing provider after several attempts"
                             )
                     post.status = derive_post_status(post)
-                    post.media.delete_after = now + timedelta(days=7)
+                    retain_post_media_until(post, now + timedelta(days=7))
                     await queue_terminal_notification(db, post)
                     failed_posts.append((post.user_id, post.id))
                     continue
@@ -979,17 +1634,33 @@ async def _cleanup_media() -> None:
             await db.scalars(
                 select(MediaAsset).where(
                     MediaAsset.delete_after.is_not(None), MediaAsset.delete_after <= datetime.now(UTC)
-                )
+                ).order_by(MediaAsset.id).with_for_update(skip_locked=True)
             )
         )
         for asset in assets:
+            active_clipping = await db.scalar(select(ClippingProject.id).where(
+                ClippingProject.source_media_id == asset.id, ClippingProject.status.in_(["queued", "submitting", "uncertain", "processing", "importing"])).limit(1))
+            generated = await db.scalar(select(GeneratedClip).where(GeneratedClip.media_id == asset.id))
+            if generated:
+                clipping = await db.get(ClippingProject, generated.project_id)
+                if clipping and clipping.status in {"queued", "submitting", "processing", "importing"}:
+                    continue
+                if generated.post_id:
+                    continue
+            if active_clipping:
+                continue
             active_post = await db.scalar(select(Post.id).where(
-                Post.media_id == asset.id, Post.status.in_(["queued", "publishing", "scheduled"])).limit(1))
+                post_uses_media(asset.id),
+                or_(
+                    Post.status.in_(["queued", "publishing", "scheduled"]),
+                    Post.media_retain_until > utcnow(),
+                ),
+            ).limit(1))
             active_subtitles = await db.scalar(select(SubtitleJob.id).where(
                 SubtitleJob.media_id == asset.id, SubtitleJob.status.in_(["queued", "transcribing", "rendering"])).limit(1))
             if active_post or active_subtitles:
                 continue
-            post_count = await db.scalar(select(func.count(Post.id)).where(Post.media_id == asset.id))
+            post_count = await db.scalar(select(func.count(Post.id)).where(post_uses_media(asset.id)))
             try:
                 await delete_subtitle_files(db, asset)
                 if asset.storage_backend == "r2":
@@ -1004,7 +1675,8 @@ async def _cleanup_media() -> None:
             except StorageError:
                 logger.exception("Could not clean up media asset %s", asset.id)
                 continue
-            if post_count:
+            clipping_reference = generated or await db.scalar(select(ClippingProject.id).where(ClippingProject.source_media_id == asset.id).limit(1))
+            if post_count or clipping_reference:
                 if asset.storage_backend == "r2":
                     asset.object_key = ""
                     asset.multipart_upload_id = None
@@ -1012,6 +1684,9 @@ async def _cleanup_media() -> None:
                     asset.storage_path = ""
                 asset.status = "expired"
                 asset.delete_after = None
+                if clipping_reference and not post_count:
+                    asset.thumbnail_key = None
+                    asset.thumbnail_path = None
             else:
                 if asset.storage_backend != "r2" and asset.thumbnail_path:
                     Path(asset.thumbnail_path).unlink(missing_ok=True)
@@ -1022,6 +1697,18 @@ async def _cleanup_media() -> None:
 @celery_app.task(name="marble.cleanup_media")
 def cleanup_media() -> None:
     asyncio.run(_cleanup_media())
+
+
+@celery_app.task(name="marble.run_clipping_project")
+def run_clipping_project(project_id: str) -> None:
+    from .clipping_worker import run_project
+    asyncio.run(run_project(project_id))
+
+
+@celery_app.task(name="marble.reconcile_clipping")
+def reconcile_clipping() -> None:
+    from .clipping_worker import reconcile_due
+    asyncio.run(reconcile_due())
 
 
 async def _process_billing_event(event_id: str) -> None:
@@ -1045,7 +1732,8 @@ def process_billing_event(event_id: str) -> None:
 
 async def _process_pending_billing_events() -> None:
     from .billing import apply_billing_event
-    from .referral_billing import setup_referral_renewal
+    from .card_renewal import reconcile_card_cancellation
+    from .referral_billing import lock_billing_user, setup_referral_renewal
 
     async with TaskSessionLocal() as db:
         events = list(
@@ -1069,6 +1757,29 @@ async def _process_pending_billing_events() -> None:
             except Exception:
                 await db.rollback()
                 logger.warning("Could not reconcile referral renewal for user %s", user_id)
+        cancellation_ids = list(await db.scalars(
+            select(Subscription.id).where(
+                Subscription.payment_method == "card",
+                Subscription.renewal_cancel_requested_at.is_not(None),
+                Subscription.renewal_cancel_confirmed_at.is_(None),
+                Subscription.paystack_subscription_code.is_not(None),
+                Subscription.paystack_email_token.is_not(None),
+            ).order_by(Subscription.renewal_cancel_requested_at).limit(100)
+        ))
+        for subscription_id in cancellation_ids:
+            try:
+                subscription = await db.get(Subscription, subscription_id)
+                if not subscription:
+                    continue
+                await lock_billing_user(db, subscription.user_id)
+                await db.refresh(subscription)
+                confirmed = await reconcile_card_cancellation(db, subscription)
+                await db.commit()
+                if confirmed:
+                    await publish_realtime_event(subscription.user_id, "billing.updated")
+            except Exception:
+                await db.rollback()
+                logger.warning("Could not reconcile card renewal cancellation for subscription %s", subscription_id)
 
 
 @celery_app.task(name="marble.process_pending_billing_events")
@@ -1507,8 +2218,12 @@ async def _enforce_expired_access() -> None:
         scheduled_posts = list(
             await db.scalars(
                 select(Post)
-                .where(Post.status == "scheduled")
+                .where(or_(
+                    Post.status == "scheduled",
+                    and_(Post.publish_mode == "scheduled", Post.publications.any(Publication.status == "scheduled")),
+                ))
                 .options(selectinload(Post.user), selectinload(Post.publications), selectinload(Post.media))
+                .with_for_update()
             )
         )
         changed: list[tuple[str, str]] = []
@@ -1517,9 +2232,19 @@ async def _enforce_expired_access() -> None:
             access = await resolve_billing_access(db, post.user)
             if access.capabilities["schedule"]:
                 continue
-            if post.provider_job_id:
+            if is_photo(post.media):
+                operation = active_operation(post)
+                if not operation or operation["kind"] != "cancel":
+                    post.schedule_operation = photo_operation(post, "cancel", access_expired=True)
+                    changed.append((post.user_id, post.id))
+                continue
+            if post.status != "scheduled":
+                continue
+            if post.provider_job_id or post.provider_request_id:
+                if has_pending_schedule_submission(post):
+                    continue
                 try:
-                    await UploadPostClient().cancel_schedule(post.provider_job_id)
+                    await cancel_provider_schedules(db, post, UploadPostClient())
                 except ProviderError:
                     continue
             post.status = "draft"

@@ -74,13 +74,21 @@ async def initialize_referral_checkout(db: AsyncSession, user: User, plan: str, 
 
 
 async def setup_referral_renewal(db: AsyncSession, user_id: str) -> None:
+    from .card_renewal import confirm_card_cancellation, reconcile_card_cancellation
+
     # Also serializes cancellation against provider subscription creation.
     await lock_billing_user(db, user_id)
     checkout = await db.get(ReferralCheckout, user_id)
     if not checkout or not checkout.paid_at or not checkout.subscription_id:
         return
     subscription = await db.get(Subscription, checkout.subscription_id)
-    if not subscription or checkout.renewal_state in {"complete", "cancelled", "attention"}:
+    if not subscription:
+        return
+    if subscription.renewal_cancel_requested_at:
+        if await reconcile_card_cancellation(db, subscription):
+            await db.commit()
+            return
+    if checkout.renewal_state in {"complete", "cancelled", "attention"}:
         return
     if subscription.cancel_at_period_end and checkout.renewal_state == "pending":
         checkout.renewal_state = "cancelled"
@@ -116,6 +124,9 @@ async def setup_referral_renewal(db: AsyncSession, user_id: str) -> None:
         await db.refresh(subscription)
         if subscription.cancel_at_period_end:
             checkout.renewal_state = "cancelled"
+            if subscription.renewal_cancel_requested_at:
+                confirm_card_cancellation(subscription)
+            checkout.authorization_code = None
             await db.commit()
             return
         try:
@@ -133,6 +144,8 @@ async def setup_referral_renewal(db: AsyncSession, user_id: str) -> None:
     subscription.paystack_email_token = match["email_token"]
     if subscription.cancel_at_period_end:
         await client.disable_subscription(subscription.paystack_subscription_code, subscription.paystack_email_token)
+        if subscription.renewal_cancel_requested_at:
+            confirm_card_cancellation(subscription)
         checkout.renewal_state = "cancelled"
     else:
         checkout.renewal_state = "complete"

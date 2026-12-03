@@ -10,18 +10,20 @@ import jwt
 from celery.exceptions import CeleryError
 from fastapi import APIRouter, Depends, Header, HTTPException, Query, Request
 from fastapi.responses import FileResponse, Response
+from kombu.exceptions import OperationalError as BrokerError
 from sqlalchemy import func, select
 from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.ext.asyncio import AsyncSession
 from starlette.requests import ClientDisconnect
 
+from .carousel import post_uses_media
 from .config import get_settings
 from .database import get_db
 from .deps import get_current_user, require_verified_user
 from .entitlements import require_capability
 from .events import publish_media_event
-from .media import append_chunk, parse_content_range
-from .models import MediaAsset, MediaUploadPart, Post, User
+from .media import PHOTO_MAX_BYTES, PHOTO_MIME_TYPES, append_chunk, parse_content_range
+from .models import GeneratedClip, MediaAsset, MediaUploadPart, Post, User
 from .schemas import MediaInitIn, MediaOut, MediaPartConfirmIn, MediaPartUrlOut, MessageOut
 from .security import create_media_token, decode_media_token
 from .storage import R2Storage, StorageError, StoredPart, normalize_etag
@@ -62,6 +64,8 @@ def media_out(
         token = create_media_token(asset.id)
         thumbnail_url = f"{settings.api_public_url}/v1/media/{asset.id}/thumbnail?token={token}"
     return MediaOut(
+        purpose=asset.purpose,
+        baked_subtitles=asset.baked_subtitles,
         id=asset.id,
         original_name=asset.original_name,
         mime_type=asset.mime_type,
@@ -97,6 +101,12 @@ async def owned_media(db: AsyncSession, user: User, media_id: str, *, lock: bool
         raise HTTPException(
             status_code=404, detail={"code": "media_not_found", "message": "Upload not found"}
         )
+    generated = await db.scalar(select(GeneratedClip).where(GeneratedClip.media_id == asset.id).limit(1))
+    if generated and generated.deleted_at:
+        raise HTTPException(404, detail={"code": "media_not_found", "message": "Video not found"})
+    if asset.purpose == "clipping" or (generated and not generated.post_id):
+        from .clipping import require_clipping
+        await require_clipping(db, user)
     return asset
 
 
@@ -104,15 +114,28 @@ async def owned_media(db: AsyncSession, user: User, media_id: str, *, lock: bool
 async def initialize_media(
     payload: MediaInitIn, user: User = Depends(require_verified_user), db: AsyncSession = Depends(get_db)
 ):
-    await require_capability(db, user, "publish")
     settings = get_settings()
-    if payload.size_bytes > settings.max_upload_bytes:
-        raise HTTPException(
-            status_code=413, detail={"code": "file_too_large", "message": "Videos can be up to 500 MB"}
-        )
-    suffix = ".mov" if payload.mime_type == "video/quicktime" else ".mp4"
+    photo = payload.mime_type in PHOTO_MIME_TYPES
+    if payload.purpose == "clipping":
+        from .clipping import require_clipping
+        await require_clipping(db, user)
+        if photo:
+            raise HTTPException(422, detail={"code": "video_required", "message": "Clips requires a video"})
+        maximum = settings.clipping_max_upload_bytes
+    else:
+        await require_capability(db, user, "publish")
+        maximum = PHOTO_MAX_BYTES if photo else settings.max_upload_bytes
+    if payload.size_bytes > maximum:
+        label = "Photos" if photo else "Videos"
+        limit = f"{maximum / 1_000_000:g} MB" if maximum < 1_000_000_000 else f"{maximum / 1_000_000_000:.3g} GB"
+        raise HTTPException(413, detail={"code": "file_too_large", "message": f"{label} can be up to {limit}"})
+    suffix = {
+        "image/jpeg": ".jpg", "image/png": ".png",
+        "video/mp4": ".mp4", "video/quicktime": ".mov",
+    }[payload.mime_type]
     asset = MediaAsset(
         user_id=user.id,
+        purpose=payload.purpose,
         original_name=Path(payload.filename).name,
         mime_type=payload.mime_type,
         size_bytes=payload.size_bytes,
@@ -565,20 +588,53 @@ async def complete_media(
     try:
         from .tasks import process_media
 
-        process_media.delay(asset.id)
-    except CeleryError as exc:
+        if asset.purpose == "clipping":
+            process_media.apply_async(args=[asset.id], queue="clipping")
+        else:
+            process_media.delay(asset.id)
+    except (CeleryError, BrokerError, OSError) as exc:
         asset = await owned_media(db, user, media_id, lock=True)
-        asset.status = "uploaded"
+        if asset.status == "processing":
+            asset.status = "uploaded"
         await db.commit()
         raise HTTPException(
             status_code=503,
             detail={
                 "code": "processing_unavailable",
-                "message": "The video was uploaded, but processing could not start. Please retry",
+                "message": "The file was uploaded, but processing could not start. Please retry",
             },
         ) from exc
     await publish_media_event(user.id, asset.id)
     return media_out(asset)
+
+
+@router.get("/{media_id}/access")
+async def media_access(media_id: str, user: User = Depends(get_current_user), db: AsyncSession = Depends(get_db)):
+    asset = await owned_media(db, user, media_id)
+    if asset.status != "ready":
+        raise HTTPException(409, detail={"code": "media_not_ready", "message": "This upload is not available yet"})
+    if asset.storage_backend == "r2":
+        if not asset.object_key:
+            raise HTTPException(404, detail="Video not found")
+        try:
+            return {"url": await R2Storage().presign_download(asset.object_key)}
+        except StorageError as exc:
+            raise HTTPException(503, detail="Video storage is temporarily unavailable") from exc
+    token = create_media_token(f"file:{asset.id}")
+    return {"url": f"{get_settings().api_public_url}/v1/media/{asset.id}/file?token={token}"}
+
+
+@router.get("/{media_id}/file", include_in_schema=False)
+async def media_file(media_id: str, token: str = Query(...), db: AsyncSession = Depends(get_db)):
+    try:
+        if decode_media_token(token) != f"file:{media_id}":
+            raise jwt.InvalidTokenError()
+    except jwt.InvalidTokenError as exc:
+        raise HTTPException(401, detail="Invalid media token") from exc
+    asset = await db.get(MediaAsset, media_id)
+    if not asset or asset.storage_backend != "local" or asset.status != "ready" or not Path(asset.storage_path).is_file():
+        raise HTTPException(404, detail="Video not found")
+    return FileResponse(asset.storage_path, media_type=asset.mime_type, headers={"Cache-Control": "private, no-store"})
 
 
 @router.get("/{media_id}/thumbnail", include_in_schema=False)
@@ -619,8 +675,13 @@ async def delete_media(
     media_id: str, user: User = Depends(require_verified_user), db: AsyncSession = Depends(get_db)
 ):
     await require_capability(db, user, "publish")
-    asset = await owned_media(db, user, media_id)
-    count = await db.scalar(select(func.count(Post.id)).where(Post.media_id == asset.id))
+    asset = await owned_media(db, user, media_id, lock=True)
+    from .models import ClippingProject, GeneratedClip
+    reference = await db.scalar(select(ClippingProject.id).where(ClippingProject.source_media_id == asset.id).limit(1))
+    clip_reference = await db.scalar(select(GeneratedClip.id).where(GeneratedClip.media_id == asset.id).limit(1))
+    if reference or clip_reference:
+        raise HTTPException(409, detail={"code": "media_in_use", "message": "Manage this video from Clips"})
+    count = await db.scalar(select(func.count(Post.id)).where(post_uses_media(asset.id)))
     if count:
         raise HTTPException(
             status_code=409, detail={"code": "media_in_use", "message": "Delete the post first"}

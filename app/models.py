@@ -121,6 +121,8 @@ class MediaAsset(Base, TimestampMixin):
     mime_type: Mapped[str] = mapped_column(String(100))
     size_bytes: Mapped[int] = mapped_column(BigInteger)
     uploaded_bytes: Mapped[int] = mapped_column(BigInteger, default=0)
+    purpose: Mapped[str] = mapped_column(String(16), default="post", server_default="post")
+    baked_subtitles: Mapped[bool] = mapped_column(Boolean, default=False, server_default="false")
     checksum_sha256: Mapped[str | None] = mapped_column(String(64), nullable=True)
     storage_path: Mapped[str] = mapped_column(Text)
     thumbnail_path: Mapped[str | None] = mapped_column(Text, nullable=True)
@@ -157,6 +159,57 @@ class MediaUploadPart(Base, TimestampMixin):
     media: Mapped[MediaAsset] = relationship(back_populates="upload_parts")
 
 
+class ClippingAccess(Base, TimestampMixin):
+    __tablename__ = "clipping_access"
+
+    user_id: Mapped[str] = mapped_column(ForeignKey("users.id", ondelete="CASCADE"), primary_key=True)
+    enabled: Mapped[bool] = mapped_column(Boolean, default=False)
+    monthly_minutes: Mapped[int] = mapped_column(Integer, default=60)
+
+
+class ClippingProject(Base, TimestampMixin):
+    __tablename__ = "clipping_projects"
+
+    id: Mapped[str] = mapped_column(String(36), primary_key=True, default=new_id)
+    user_id: Mapped[str] = mapped_column(ForeignKey("users.id", ondelete="CASCADE"), index=True)
+    source_media_id: Mapped[str] = mapped_column(ForeignKey("media_assets.id", ondelete="RESTRICT"), unique=True)
+    name: Mapped[str] = mapped_column(String(255))
+    status: Mapped[str] = mapped_column(String(24), default="queued", index=True)
+    options: Mapped[dict] = mapped_column(JSON, default=dict)
+    model: Mapped[str] = mapped_column(String(32), default="clip_v1")
+    period: Mapped[str] = mapped_column(String(7), index=True)
+    source_seconds: Mapped[int] = mapped_column(Integer)
+    reserved_credit_milli: Mapped[int] = mapped_column(Integer)
+    billing_status: Mapped[str] = mapped_column(String(16), default="reserved")
+    provider_project_id: Mapped[str | None] = mapped_column(String(64), nullable=True, unique=True)
+    submission_started_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    next_check_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True, index=True)
+    run_token: Mapped[str | None] = mapped_column(String(36), nullable=True)
+    lease_until: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    error_message: Mapped[str | None] = mapped_column(Text, nullable=True)
+    source: Mapped[MediaAsset] = relationship()
+    clips: Mapped[list[GeneratedClip]] = relationship(back_populates="project", cascade="all, delete-orphan")
+
+
+class GeneratedClip(Base, TimestampMixin):
+    __tablename__ = "generated_clips"
+    __table_args__ = (UniqueConstraint("project_id", "provider_clip_id", name="uq_generated_provider_clip"),)
+
+    id: Mapped[str] = mapped_column(String(36), primary_key=True, default=new_id)
+    user_id: Mapped[str] = mapped_column(ForeignKey("users.id", ondelete="CASCADE"), index=True)
+    project_id: Mapped[str] = mapped_column(ForeignKey("clipping_projects.id", ondelete="CASCADE"), index=True)
+    provider_clip_id: Mapped[str] = mapped_column(String(64))
+    media_id: Mapped[str | None] = mapped_column(ForeignKey("media_assets.id", ondelete="SET NULL"), nullable=True, index=True)
+    post_id: Mapped[str | None] = mapped_column(ForeignKey("posts.id", ondelete="SET NULL"), nullable=True, index=True)
+    title: Mapped[str] = mapped_column(String(255))
+    status: Mapped[str] = mapped_column(String(24), default="importing")
+    error_message: Mapped[str | None] = mapped_column(Text, nullable=True)
+    deleted_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    project: Mapped[ClippingProject] = relationship(back_populates="clips")
+    media: Mapped[MediaAsset | None] = relationship()
+    post: Mapped[Post | None] = relationship()
+
+
 class SubtitleJob(Base, TimestampMixin):
     __tablename__ = "subtitle_jobs"
     __table_args__ = (UniqueConstraint("media_id", "fingerprint", name="uq_subtitle_media_fingerprint"),)
@@ -179,6 +232,7 @@ class SubtitleJob(Base, TimestampMixin):
 
 class Post(Base, TimestampMixin):
     __tablename__ = "posts"
+    __table_args__ = (UniqueConstraint("user_id", "draft_key", name="uq_post_user_draft_key"),)
 
     id: Mapped[str] = mapped_column(String(36), primary_key=True, default=new_id)
     user_id: Mapped[str] = mapped_column(ForeignKey("users.id", ondelete="CASCADE"), index=True)
@@ -197,9 +251,15 @@ class Post(Base, TimestampMixin):
     provider_request_id: Mapped[str | None] = mapped_column(String(255), nullable=True, index=True)
     provider_job_id: Mapped[str | None] = mapped_column(String(255), nullable=True, index=True)
     schedule_revision: Mapped[int] = mapped_column(Integer, default=0)
+    schedule_operation: Mapped[dict | None] = mapped_column(JSON, nullable=True)
+    draft_key: Mapped[str | None] = mapped_column(String(36))
+    media_retain_until: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
 
     user: Mapped[User] = relationship(back_populates="posts")
     media: Mapped[MediaAsset] = relationship(back_populates="posts")
+    carousel_items: Mapped[list[PostCarouselMedia]] = relationship(
+        cascade="all, delete-orphan", order_by="PostCarouselMedia.position",
+    )
     versions: Mapped[list[PlatformVersion]] = relationship(
         back_populates="post", cascade="all, delete-orphan"
     )
@@ -209,6 +269,19 @@ class Post(Base, TimestampMixin):
     notifications: Mapped[list[PostNotification]] = relationship(
         back_populates="post", cascade="all, delete-orphan"
     )
+
+
+class PostCarouselMedia(Base):
+    __tablename__ = "post_carousel_media"
+    __table_args__ = (
+        PrimaryKeyConstraint("post_id", "position"),
+        UniqueConstraint("post_id", "media_id", name="uq_post_carousel_media_asset"),
+    )
+
+    post_id: Mapped[str] = mapped_column(ForeignKey("posts.id", ondelete="CASCADE"))
+    position: Mapped[int] = mapped_column(Integer)
+    media_id: Mapped[str] = mapped_column(ForeignKey("media_assets.id", ondelete="RESTRICT"), index=True)
+    media: Mapped[MediaAsset] = relationship()
 
 
 class PlatformVersion(Base, TimestampMixin):
@@ -312,6 +385,7 @@ class Subscription(Base, TimestampMixin):
     user_id: Mapped[str] = mapped_column(ForeignKey("users.id", ondelete="CASCADE"), index=True)
     plan: Mapped[str] = mapped_column(String(16), index=True)
     status: Mapped[str] = mapped_column(String(24), default="pending", index=True)
+    payment_method: Mapped[str] = mapped_column(String(16), default="card", server_default="card")
     reference: Mapped[str | None] = mapped_column(String(255), unique=True, nullable=True, index=True)
     paystack_customer_code: Mapped[str | None] = mapped_column(String(255), nullable=True)
     paystack_subscription_code: Mapped[str | None] = mapped_column(String(255), nullable=True, index=True)
@@ -322,8 +396,31 @@ class Subscription(Base, TimestampMixin):
     grace_until: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
     cancel_at_period_end: Mapped[bool] = mapped_column(Boolean, default=False)
     cancelled_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    renewal_cancel_requested_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    renewal_cancel_confirmed_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
 
     user: Mapped[User] = relationship(back_populates="subscriptions", foreign_keys=[user_id])
+
+
+class BankTransferCheckout(Base, TimestampMixin):
+    __tablename__ = "bank_transfer_checkouts"
+
+    reference: Mapped[str] = mapped_column(String(255), primary_key=True)
+    user_id: Mapped[str] = mapped_column(ForeignKey("users.id", ondelete="CASCADE"), index=True)
+    plan: Mapped[str] = mapped_column(String(16))
+    payment_method: Mapped[str] = mapped_column(String(16), default="bank_transfer", server_default="bank_transfer")
+    amount_kobo: Mapped[int] = mapped_column(BigInteger)
+    original_amount_kobo: Mapped[int] = mapped_column(BigInteger)
+    authorization_url: Mapped[str | None] = mapped_column(Text, nullable=True)
+    closed_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    paid_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    subscription_id: Mapped[str | None] = mapped_column(ForeignKey("subscriptions.id", ondelete="SET NULL"), nullable=True, index=True)
+    previous_subscription_id: Mapped[str | None] = mapped_column(ForeignKey("subscriptions.id", ondelete="SET NULL"), nullable=True)
+    reversed_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    reversal_reason: Mapped[str | None] = mapped_column(String(40), nullable=True)
+    paystack_subscription_code: Mapped[str | None] = mapped_column(String(255), nullable=True)
+    paystack_email_token: Mapped[str | None] = mapped_column(String(255), nullable=True)
+    next_payment_date: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
 
 
 class BillingEvent(Base):

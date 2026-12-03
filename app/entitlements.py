@@ -24,7 +24,9 @@ class BillingAccess:
     trial_consumed: bool = False
     trial_post_id: str | None = None
     cancel_at_period_end: bool = False
+    renewal_cancellation_pending: bool = False
     enforcement_enabled: bool = False
+    payment_method: str | None = None
 
     def payload(self) -> dict:
         return asdict(self)
@@ -101,6 +103,7 @@ async def resolve_billing_access(db: AsyncSession, user: User) -> BillingAccess:
         grace_until = _aware(subscription.grace_until)
         in_grace = subscription.status == "grace" and bool(grace_until and grace_until > now)
         if subscription.status != "grace" or in_grace:
+            cancellation_pending = bool(subscription.renewal_cancel_requested_at and not subscription.renewal_cancel_confirmed_at)
             return BillingAccess(
                 tier="grace" if in_grace else subscription.plan,
                 plan=subscription.plan,
@@ -109,8 +112,10 @@ async def resolve_billing_access(db: AsyncSession, user: User) -> BillingAccess:
                 grace_until=grace_until,
                 trial_consumed=bool(trial),
                 trial_post_id=trial.post_id if trial else None,
-                cancel_at_period_end=subscription.cancel_at_period_end,
+                cancel_at_period_end=subscription.cancel_at_period_end and not cancellation_pending,
+                renewal_cancellation_pending=cancellation_pending,
                 enforcement_enabled=True,
+                payment_method=subscription.payment_method,
             )
 
     trial_ends_at = _aware(user.trial_ends_at)

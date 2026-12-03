@@ -1,16 +1,23 @@
 import asyncio
+import logging
 from datetime import UTC, datetime
+from typing import Literal
 
 from fastapi import APIRouter, Depends, HTTPException
+from pydantic import BaseModel
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from .config import get_settings
+from .content import TIKTOK_PHOTO_PRIVACY
 from .database import get_db
 from .deps import require_verified_user
 from .models import SocialConnection, User
 from .providers import ProviderError, UploadPostClient
 from .schemas import AuthorizeOut, ConnectionOut, FacebookPageOut, FacebookPageSelection, MessageOut, Platform
+
+logger = logging.getLogger("uvicorn.error.connections")
+CONNECTION_OPEN_TIMEOUT_SECONDS = 15
 
 router = APIRouter(prefix="/v1/connections", tags=["connections"])
 PLATFORMS: tuple[str, ...] = ("tiktok", "instagram", "youtube", "facebook", "x", "linkedin")
@@ -146,6 +153,29 @@ async def sync_connections(db: AsyncSession, user: User) -> list[SocialConnectio
     return rows
 
 
+async def tiktok_photo_privacy_options(profile: str) -> list[str]:
+    settings = await UploadPostClient().tiktok_settings(profile)
+    choices = settings.get("privacy_level_options")
+    return [option for option in TIKTOK_PHOTO_PRIVACY if option in choices] if isinstance(choices, list) else []
+
+
+@router.get("/tiktok/publishing-settings")
+async def tiktok_publishing_settings(
+    user: User = Depends(require_verified_user), db: AsyncSession = Depends(get_db),
+):
+    connection = await db.scalar(select(SocialConnection).where(
+        SocialConnection.user_id == user.id, SocialConnection.platform == "tiktok",
+    ))
+    if not connection or connection.status != "connected" or connection.reauth_required:
+        raise HTTPException(409, detail={"code": "accounts_not_connected", "message": "Reconnect TikTok"})
+    if "photo_privacy" not in (connection.capabilities or []):
+        raise HTTPException(409, detail={"code": "tiktok_reconnect_required", "message": "Reconnect TikTok to choose photo privacy"})
+    try:
+        return {"privacy_level_options": await tiktok_photo_privacy_options(user.upload_post_profile)}
+    except ProviderError as exc:
+        raise HTTPException(exc.status_code, detail={"code": exc.code, "message": str(exc)}) from exc
+
+
 @router.get("", response_model=list[ConnectionOut])
 async def list_connections(user: User = Depends(require_verified_user), db: AsyncSession = Depends(get_db)):
     rows = await ensure_rows(db, user)
@@ -156,44 +186,60 @@ async def list_connections(user: User = Depends(require_verified_user), db: Asyn
 async def synchronize(user: User = Depends(require_verified_user), db: AsyncSession = Depends(get_db)):
     try:
         rows = await sync_connections(db, user)
+        logger.info("connection_sync user_id=%s statuses=%s", user.id, ",".join(f"{row.platform}:{row.status}" for row in rows))
     except ProviderError as exc:
+        logger.warning("connection_sync user_id=%s stage=failed status=%s", user.id, exc.status_code)
         raise HTTPException(
             status_code=exc.status_code, detail={"code": exc.code, "message": str(exc)}
         ) from exc
     return [connection_out(item) for item in rows]
 
 
-@router.post("/{platform}/authorize", response_model=AuthorizeOut)
-async def authorize(platform: Platform, user: User = Depends(require_verified_user)):
+class ConnectionEventIn(BaseModel):
+    stage: Literal["returned", "confirmed", "failed", "cancelled", "needs_selection"]
+
+
+@router.post("/{platform}/events", response_model=MessageOut)
+async def connection_event(platform: Platform, payload: ConnectionEventIn, user: User = Depends(require_verified_user)):
+    # Client-reported progress is diagnostic only, never proof of authorization.
+    logger.info("connection_progress user_id=%s platform=%s stage=%s source=client", user.id, platform, payload.stage)
+    return MessageOut(message="Recorded")
+
+
+async def open_connection(platform: Platform, user: User, *, manage: bool = False) -> AuthorizeOut:
     redirect_url = f"{get_settings().frontend_url}/accounts?connect_platform={platform}"
     client = UploadPostClient()
+    logger.info("connection_open user_id=%s platform=%s stage=started manage=%s", user.id, platform, manage)
     try:
-        try:
-            await client.get_profile(user.upload_post_profile)
-        except ProviderError as exc:
-            if exc.status_code != 404:
-                raise
-            await client.create_profile(user.upload_post_profile)
-        url = await client.connection_url(user.upload_post_profile, platform, redirect_url)
+        # One deadline covers profile lookup, optional creation and link generation.
+        async with asyncio.timeout(CONNECTION_OPEN_TIMEOUT_SECONDS):
+            if not manage:
+                try:
+                    await client.get_profile(user.upload_post_profile)
+                except ProviderError as exc:
+                    if exc.status_code != 404:
+                        raise
+                    await client.create_profile(user.upload_post_profile)
+            url = await client.connection_access_url(user.upload_post_profile, platform, redirect_url)
+    except TimeoutError as exc:
+        logger.warning("connection_open user_id=%s platform=%s stage=failed code=connection_timeout", user.id, platform)
+        raise HTTPException(status_code=504, detail={"code": "connection_timeout", "message": "Opening the connection took too long. Please try again."}) from exc
     except ProviderError as exc:
-        raise HTTPException(
-            status_code=exc.status_code, detail={"code": exc.code, "message": str(exc)}
-        ) from exc
+        # Log only a numeric status; provider messages can contain sensitive URLs.
+        logger.warning("connection_open user_id=%s platform=%s stage=failed status=%s", user.id, platform, exc.status_code)
+        raise HTTPException(status_code=exc.status_code, detail={"code": exc.code, "message": str(exc)}) from exc
+    logger.info("connection_open user_id=%s platform=%s stage=link_ready", user.id, platform)
     return AuthorizeOut(authorize_url=url)
+
+
+@router.post("/{platform}/authorize", response_model=AuthorizeOut)
+async def authorize(platform: Platform, user: User = Depends(require_verified_user)):
+    return await open_connection(platform, user)
 
 
 @router.post("/{platform}/manage", response_model=AuthorizeOut)
 async def manage_connection(platform: Platform, user: User = Depends(require_verified_user)):
-    """Open Upload-Post's branded manager for reconnecting or disconnecting one account."""
-    redirect_url = f"{get_settings().frontend_url}/accounts?connect_platform={platform}"
-    client = UploadPostClient()
-    try:
-        url = await client.connection_access_url(user.upload_post_profile, platform, redirect_url)
-    except ProviderError as exc:
-        raise HTTPException(
-            status_code=exc.status_code, detail={"code": exc.code, "message": str(exc)}
-        ) from exc
-    return AuthorizeOut(authorize_url=url)
+    return await open_connection(platform, user, manage=True)
 
 
 @router.get("/facebook/pages", response_model=list[FacebookPageOut])

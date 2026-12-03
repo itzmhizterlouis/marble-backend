@@ -1,7 +1,9 @@
 from datetime import datetime
 from typing import Literal
 
-from pydantic import BaseModel, EmailStr, Field, field_validator
+from pydantic import UUID4, BaseModel, EmailStr, Field, field_validator
+
+from .media import MAX_CAROUSEL_PHOTOS
 
 Platform = Literal["tiktok", "instagram", "youtube", "facebook", "x", "linkedin"]
 
@@ -99,8 +101,9 @@ class FacebookPageSelection(BaseModel):
 
 
 class MediaInitIn(BaseModel):
+    purpose: Literal["post", "clipping"] = "post"
     filename: str = Field(min_length=1, max_length=255)
-    mime_type: Literal["video/mp4", "video/quicktime"]
+    mime_type: Literal["video/mp4", "video/quicktime", "image/jpeg", "image/png"]
     size_bytes: int = Field(gt=0)
 
 
@@ -117,6 +120,8 @@ class MediaPartUrlOut(BaseModel):
 
 
 class MediaOut(BaseModel):
+    purpose: Literal["post", "clipping"] = "post"
+    baked_subtitles: bool = False
     id: str
     original_name: str
     mime_type: str
@@ -140,14 +145,22 @@ class VersionIn(BaseModel):
     options: dict = Field(default_factory=dict)
 
 
-class PostUpsertIn(BaseModel):
-    subtitle_job_id: str | None = None
+class PostMediaIn(BaseModel):
     media_id: str
+    media_ids: list[str] | None = Field(default=None, max_length=MAX_CAROUSEL_PHOTOS)
+
+
+class PostUpsertIn(PostMediaIn):
+    subtitle_job_id: str | None = None
     title: str = Field(default="", max_length=255)
     caption: str = Field(default="", max_length=63206)
     hashtags: list[str] = Field(default_factory=list)
     versions: list[VersionIn] = Field(default_factory=list)
     content_format_version: Literal[1, 2] = 1
+
+
+class PostCreateIn(PostUpsertIn):
+    draft_key: UUID4 | None = None
 
 
 class PublishIn(BaseModel):
@@ -185,12 +198,14 @@ class PublicationOut(BaseModel):
     submitted_caption: str | None = None
     submitted_title: str | None = None
     submitted_hashtags: list[str] | None = None
+    scheduled_at: datetime | None = None
 
 
 class PostOut(BaseModel):
     subtitle_job_id: str | None = None
     id: str
     media: MediaOut
+    media_items: list[MediaOut]
     title: str
     caption: str
     hashtags: list[str]
@@ -201,6 +216,9 @@ class PostOut(BaseModel):
     schedule_timezone: str | None
     provider_job_id: str | None
     can_edit_schedule: bool
+    can_cancel_schedule: bool = False
+    schedule_operation: Literal["updating", "cancelling"] | None = None
+    schedule_operation_error: str | None = None
     versions: list[VersionIn]
     publications: list[PublicationOut]
     created_at: datetime

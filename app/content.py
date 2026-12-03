@@ -8,6 +8,8 @@ from typing import Any
 
 from twitter_text import parse_tweet
 
+from .media import PHOTO_MIME_TYPES
+
 INSTAGRAM_PROHIBITED_HASHTAGS = {
     "a$$",
     "abdl",
@@ -175,13 +177,42 @@ def x_caption_units(text: str) -> int:
     return parse_tweet(text).weightedLength
 
 
+TIKTOK_PHOTO_PRIVACY = ("PUBLIC_TO_EVERYONE", "MUTUAL_FOLLOW_FRIENDS", "FOLLOWER_OF_CREATOR", "SELF_ONLY")
+
+
+def is_photo(media: Any) -> bool:
+    return getattr(media, "mime_type", None) in PHOTO_MIME_TYPES
+
+
+def validate_post_media(media: Any, versions: Iterable[Any], *, photo_count: int = 1) -> None:
+    versions = list(versions)
+    if not is_photo(media):
+        validate_video_platforms(media, [_value(version, "platform") for version in versions])
+        return
+    errors = {}
+    for version in versions:
+        platform = _value(version, "platform")
+        if platform == "youtube":
+            errors["versions.youtube.media"] = "YouTube does not support photo posts"
+        elif platform == "linkedin" and photo_count > 1:
+            errors["versions.linkedin.media"] = "Choose a single photo for LinkedIn or remove LinkedIn from this post"
+        elif platform == "x" and photo_count > 4:
+            errors["versions.x.media"] = "Remove photos or deselect X to keep this as one post"
+        elif platform == "tiktok":
+            options = _value(version, "options", {}) or {}
+            if options.get("photo_privacy_level") not in TIKTOK_PHOTO_PRIVACY:
+                errors["versions.tiktok.photo_privacy_level"] = "Choose who can see this TikTok photo"
+    if errors:
+        raise ContentValidationError(errors)
+
+
 def validate_video_platforms(media: Any, platforms: Iterable[str]) -> None:
     """Check metadata available after Reverb's existing video processing."""
     errors = {}
     for platform in platforms:
-        if platform not in {"x", "linkedin"}:
+        if platform not in {"x", "linkedin", "instagram", "facebook"}:
             continue
-        label = "X" if platform == "x" else "LinkedIn"
+        label = {"x": "X", "linkedin": "LinkedIn", "instagram": "Instagram", "facebook": "Facebook"}[platform]
         duration = media.duration_seconds
         width, height = media.width, media.height
         message = None
@@ -192,6 +223,12 @@ def validate_video_platforms(media: Any, platforms: Iterable[str]) -> None:
                 message = "LinkedIn videos must be between 3 seconds and 30 minutes."
             elif width and height and (not 256 <= width <= 4096 or not 144 <= height <= 2304 or not 1 / 2.4 <= width / height <= 2.4):
                 message = "LinkedIn requires 256×144 to 4096×2304 pixels and an aspect ratio between 1:2.4 and 2.4:1."
+        elif platform == "instagram":
+            if media.size_bytes > 300_000_000:
+                message = "Instagram videos can be up to 300 MB. Choose a smaller file or remove Instagram."
+        elif platform == "facebook":
+            if media.size_bytes > 1_000_000_000:
+                message = "Reverb limits Facebook Reels to 1 GB. Choose a smaller file or remove Facebook."
         else:
             if media.size_bytes > 8_000_000_000 or (duration is not None and duration > 1200):
                 message = "X videos must be at most 20 minutes and 8 GB in Reverb."
@@ -293,7 +330,7 @@ def compile_platform_contents(
     return compiled
 
 
-def validate_compiled_contents(contents: Iterable[CompiledPlatformContent]) -> None:
+def validate_compiled_contents(contents: Iterable[CompiledPlatformContent], *, photo: bool = False) -> None:
     contents = list(contents)
     field_errors: dict[str, str] = {}
     selected = {content.platform for content in contents}
@@ -312,8 +349,11 @@ def validate_compiled_contents(contents: Iterable[CompiledPlatformContent]) -> N
             continue
         if platform == "tiktok":
             count = utf16_units(content.caption)
-            if count > 2200:
-                field_errors[caption_field] = f"Reduce by {count - 2200} UTF-16 units"
+            limit = 4000 if photo else 2200
+            if count > limit:
+                field_errors[caption_field] = f"Reduce by {count - limit} UTF-16 units"
+            if photo and content.title and utf16_units(content.title) > 90:
+                field_errors[title_field] = "TikTok photo titles can be up to 90 characters"
         elif platform == "instagram":
             count = len(content.caption)
             if count > 2200:
@@ -339,7 +379,7 @@ def validate_compiled_contents(contents: Iterable[CompiledPlatformContent]) -> N
         elif platform == "x":
             count = x_caption_units(content.caption)
             if count > 280:
-                field_errors[caption_field] = "Shorten the X caption to 280 weighted characters, including hashtags. Reverb publishes one video post, not a thread."
+                field_errors[caption_field] = "Shorten the X caption to 280 weighted characters, including hashtags. Reverb publishes a single post."
         elif platform == "linkedin":
             count = utf16_units(content.caption)
             if count > 3000:
@@ -365,6 +405,7 @@ def compile_and_validate(
     hashtags: Iterable[str],
     versions: Iterable[Any],
     content_format_version: int,
+    photo: bool = False,
 ) -> list[CompiledPlatformContent]:
     compiled = compile_platform_contents(
         shared_caption=shared_caption,
@@ -372,7 +413,7 @@ def compile_and_validate(
         versions=versions,
         content_format_version=content_format_version,
     )
-    validate_compiled_contents(compiled)
+    validate_compiled_contents(compiled, photo=photo)
     return compiled
 
 

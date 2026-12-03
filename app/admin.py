@@ -1,7 +1,9 @@
 from __future__ import annotations
 
+import re
 from collections import Counter
 from datetime import UTC, datetime, timedelta
+from urllib.parse import quote
 
 from fastapi import APIRouter, Depends, HTTPException, Query
 from pydantic import BaseModel, Field
@@ -14,6 +16,7 @@ from .deps import get_current_user
 from .entitlements import TRIAL_DAYS, TRIAL_EXTENSION_DAYS, resolve_billing_access
 from .events import publish_realtime_event
 from .models import (
+    ClippingAccess,
     ComplimentaryGrant,
     EntitlementAuditEvent,
     FeatureFlag,
@@ -60,6 +63,38 @@ async def require_admin(user: User = Depends(get_current_user)) -> User:
     return user
 
 
+def _connected_profile_url(connection: SocialConnection) -> str | None:
+    if connection.status != "connected":
+        return None
+
+    platform = connection.platform
+    page_id = connection.target_page_id or ""
+    # Upload-Post's username is an opaque account identifier. Use the public
+    # handle unless the platform provides a public URL based on a known ID.
+    handle = (connection.handle or "").strip().removeprefix("@")
+    if platform == "facebook":
+        return f"https://www.facebook.com/{page_id}" if re.fullmatch(r"[0-9]+", page_id) else None
+    if platform == "linkedin" and page_id:
+        return f"https://www.linkedin.com/company/{page_id}/" if re.fullmatch(r"[0-9]+", page_id) else None
+    if platform == "youtube":
+        for identifier in (connection.provider_account_id, connection.username):
+            if identifier and re.fullmatch(r"UC[A-Za-z0-9_-]{22}", identifier):
+                return f"https://www.youtube.com/channel/{identifier}"
+        if re.fullmatch(r"[\w.-]{3,30}", handle) and any(char.isalnum() for char in handle):
+            return f"https://www.youtube.com/@{quote(handle, safe='')}"
+        return None
+
+    if platform == "instagram" and re.fullmatch(r"[A-Za-z0-9_][A-Za-z0-9_.]{0,29}", handle):
+        return f"https://www.instagram.com/{handle}/"
+    if platform == "tiktok" and re.fullmatch(r"[A-Za-z0-9_][A-Za-z0-9_.]{0,23}", handle):
+        return f"https://www.tiktok.com/@{handle}"
+    if platform == "x" and re.fullmatch(r"[A-Za-z0-9_]{1,15}", handle):
+        return f"https://x.com/{handle}"
+    if platform == "linkedin" and re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9-]{2,99}", handle):
+        return f"https://www.linkedin.com/in/{handle}/"
+    return None
+
+
 @router.get("/users")
 async def list_users(
     q: str = Query(default="", max_length=160),
@@ -100,22 +135,26 @@ async def list_users(
         )
     ).all()
     connected: dict[str, list[str]] = {}
+    profile_urls: dict[str, dict[str, str]] = {}
     if users:
-        rows = await db.execute(
-            select(SocialConnection.user_id, SocialConnection.platform)
+        rows = await db.scalars(
+            select(SocialConnection)
             .where(
                 SocialConnection.user_id.in_([user.id for user, _ in users]),
                 SocialConnection.status.in_(CONNECTED_STATUSES),
             )
             .order_by(SocialConnection.platform)
         )
-        for user_id, platform in rows.all():
-            connected.setdefault(user_id, []).append(platform)
+        for connection in rows:
+            connected.setdefault(connection.user_id, []).append(connection.platform)
+            if url := _connected_profile_url(connection):
+                profile_urls.setdefault(connection.user_id, {})[connection.platform] = url
     totals = (
         await db.execute(
             select(func.count(User.id), func.count(User.id).filter(User.email_verified.is_(True)))
         )
     ).one()
+    clipping_users = set(await db.scalars(select(ClippingAccess.user_id).where(ClippingAccess.enabled.is_(True))))
     return {
         "total_users": totals[0],
         "verified_users": totals[1],
@@ -132,7 +171,9 @@ async def list_users(
                 "created_at": user.created_at,
                 "post_count": post_count,
                 "connected_platforms": connected.get(user.id, []),
+                "connected_profile_urls": profile_urls.get(user.id, {}),
                 "billing": (await resolve_billing_access(db, user)).payload(),
+                "clipping_enabled": user.id in clipping_users,
             }
             for user, post_count in users
         ]

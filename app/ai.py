@@ -136,6 +136,8 @@ async def create_generation(payload: GenerateIn, user: User = Depends(get_curren
     )
     if not post:
         raise HTTPException(status_code=404, detail={"code": "post_not_found", "message": "Draft not found"})
+    if post.media.mime_type.startswith("image/"):
+        raise HTTPException(422, detail={"code": "video_required", "message": "AI caption generation requires a video"})
     if post.media.status != "ready":
         raise HTTPException(status_code=409, detail={"code": "media_not_ready", "message": "Finish processing the video first"})
     if not post.versions:

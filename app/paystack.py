@@ -30,8 +30,11 @@ class PaystackClient:
             body = response.json()
         except ValueError as exc:
             raise PaystackError("Paystack returned an invalid response") from exc
+        if not isinstance(body, dict):
+            raise PaystackError("Paystack returned an invalid response")
         if response.is_error or body.get("status") is False:
-            raise PaystackError(str(body.get("message") or "Paystack request failed"), response.status_code)
+            status_code = response.status_code if response.is_error else 502
+            raise PaystackError(str(body.get("message") or "Paystack request failed"), status_code)
         return body.get("data") or {}
 
     async def initialize_checkout(self, *, email: str, plan_code: str, plan: str, user_id: str, amount_kobo: int | None = None, reference: str | None = None) -> dict:
@@ -41,7 +44,9 @@ class PaystackClient:
             "metadata": {"reverb_user_id": user_id, "reverb_plan": plan},
         }
         if amount_kobo is None:
-            payload["plan"] = plan_code
+            payload.update(plan=plan_code, channels=["card"])
+            if reference:
+                payload["reference"] = reference
         else:
             # A plan overrides amount. Charge the discounted month separately,
             # then use its reusable authorization for full-price renewal.
@@ -51,6 +56,19 @@ class PaystackClient:
             "/transaction/initialize",
             json=payload,
         )
+
+    async def initialize_bank_transfer(
+        self, *, email: str, plan: str, user_id: str, amount_kobo: int, reference: str,
+    ) -> dict:
+        return await self._request("POST", "/transaction/initialize", json={
+            "email": email,
+            "amount": amount_kobo,
+            "currency": "NGN",
+            "channels": ["bank_transfer"],
+            "callback_url": self.settings.paystack_callback_url,
+            "reference": reference,
+            "metadata": {"reverb_user_id": user_id, "reverb_plan": plan},
+        })
 
     async def create_subscription(self, customer: str, plan_code: str, authorization: str, start_date: str) -> dict:
         return await self._request("POST", "/subscription", json={
